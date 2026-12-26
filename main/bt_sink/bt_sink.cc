@@ -30,7 +30,9 @@ esp_err_t BtSinkInit(void) {
     return err;
   }
 
-  return BtGapSetDiscoverable(true);
+  // Discoverable only when no ACL link is up. The radio stays connectable.
+  BtGapRefreshScanMode();
+  return ESP_OK;
 }
 
 esp_err_t BtSinkDeinit(void) {

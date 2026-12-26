@@ -11,6 +11,7 @@
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/ringbuf.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 #include "audio_codec.h"
@@ -31,11 +32,16 @@ constexpr int kMaxInputSamples = (kReceiveBytes + kMaxCarryBytes) / 2;
 
 AudioCodec* codec = nullptr;
 RingbufHandle_t ring_buffer = nullptr;
+RingbufHandle_t hold_buffer = nullptr;
+SemaphoreHandle_t playback_mutex = nullptr;
 TaskHandle_t playback_task = nullptr;
 std::atomic<bool> running{false};
 std::atomic<bool> flush_requested{false};
+std::atomic<bool> switch_pending{false};
 std::atomic<int> stream_sample_rate{44100};
 std::atomic<int> stream_channels{2};
+std::atomic<int> pending_sample_rate{44100};
+std::atomic<int> pending_channels{2};
 std::atomic<uint32_t> format_generation{0};
 bool warned_unsupported = false;
 uint32_t convert_chunks = 0;
@@ -184,15 +190,41 @@ void ResetStreamState() {
   written_samples = 0;
 }
 
-void DrainRingBuffer() {
-  if (ring_buffer == nullptr) {
+void DrainRingBuffer(RingbufHandle_t buffer) {
+  if (buffer == nullptr) {
     return;
   }
   size_t item_size = 0;
   void* item = nullptr;
-  while ((item = xRingbufferReceiveUpTo(ring_buffer, &item_size, 0,
+  while ((item = xRingbufferReceiveUpTo(buffer, &item_size, 0,
                                         kReceiveBytes)) != nullptr) {
-    vRingbufferReturnItem(ring_buffer, item);
+    vRingbufferReturnItem(buffer, item);
+  }
+}
+
+void* ReceiveHoldItem(size_t* item_size) {
+  if (hold_buffer == nullptr || item_size == nullptr) {
+    return nullptr;
+  }
+  return xRingbufferReceiveUpTo(hold_buffer, item_size, 0, kReceiveBytes);
+}
+
+void ApplyPendingFormat() {
+  stream_sample_rate.store(pending_sample_rate.load());
+  stream_channels.store(pending_channels.load());
+  format_generation.fetch_add(1);
+  ESP_LOGI(kTag, "stream format rate=%d channels=%d", stream_sample_rate.load(),
+           stream_channels.load());
+}
+
+void LogResampleMode() {
+  const int stream_rate = stream_sample_rate.load();
+  const int codec_rate = codec != nullptr ? codec->OutputSampleRate() : 0;
+  if (stream_rate != codec_rate) {
+    ESP_LOGI(kTag, "resample enabled, stream=%d codec=%d", stream_rate,
+             codec_rate);
+  } else {
+    ESP_LOGI(kTag, "resample bypassed, rate=%d", stream_rate);
   }
 }
 
@@ -281,24 +313,89 @@ void WriteConverted(const uint8_t* data, int bytes) {
   }
 }
 
+void ConvertReceived(RingbufHandle_t buffer, void* item, size_t item_size) {
+  const uint8_t* received = static_cast<const uint8_t*>(item);
+  int pending_size = carry_size;
+  if (carry_size > 0) {
+    std::memcpy(pending_bytes, carry_bytes, static_cast<size_t>(carry_size));
+  }
+  std::memcpy(pending_bytes + pending_size, received, item_size);
+  pending_size += static_cast<int>(item_size);
+  vRingbufferReturnItem(buffer, item);
+
+  const int input_channels = stream_channels.load();
+  const int frame_bytes = input_channels * static_cast<int>(sizeof(int16_t));
+  if (frame_bytes <= 0) {
+    carry_size = 0;
+    return;
+  }
+  const int aligned = pending_size - (pending_size % frame_bytes);
+  if (aligned > 0) {
+    WriteConverted(pending_bytes, aligned);
+  }
+  carry_size = pending_size - aligned;
+  if (carry_size > 0 && carry_size <= kMaxCarryBytes) {
+    std::memcpy(carry_bytes, pending_bytes + aligned,
+                static_cast<size_t>(carry_size));
+  } else {
+    carry_size = 0;
+  }
+}
+
+void HandlePlaybackBoundary() {
+  const bool switching = switch_pending.load();
+  const bool flushing = flush_requested.exchange(false);
+  if (!switching && !flushing) {
+    return;
+  }
+
+  DrainRingBuffer(ring_buffer);
+  ResetStreamState();
+  if (!switching) {
+    if (playback_mutex != nullptr) {
+      xSemaphoreTake(playback_mutex, portMAX_DELAY);
+    }
+    DrainRingBuffer(hold_buffer);
+    if (playback_mutex != nullptr) {
+      xSemaphoreGive(playback_mutex);
+    }
+    return;
+  }
+
+  ApplyPendingFormat();
+  ResetStreamState();
+  LogResampleMode();
+  seen_format_generation = format_generation.load();
+
+  // New-source PCM waits in the hold buffer until old data is gone.
+  for (;;) {
+    if (playback_mutex != nullptr) {
+      xSemaphoreTake(playback_mutex, portMAX_DELAY);
+    }
+    size_t item_size = 0;
+    void* item = ReceiveHoldItem(&item_size);
+    if (item == nullptr || item_size == 0) {
+      switch_pending.store(false);
+      if (playback_mutex != nullptr) {
+        xSemaphoreGive(playback_mutex);
+      }
+      break;
+    }
+    if (playback_mutex != nullptr) {
+      xSemaphoreGive(playback_mutex);
+    }
+    ConvertReceived(hold_buffer, item, item_size);
+  }
+}
+
 void PlaybackTask(void* /*arg*/) {
   while (running.load()) {
-    if (flush_requested.exchange(false)) {
-      DrainRingBuffer();
-      ResetStreamState();
-    }
+    HandlePlaybackBoundary();
     const uint32_t generation = format_generation.load();
     if (generation != seen_format_generation) {
       seen_format_generation = generation;
       ResetStreamState();
-      const int stream_rate = stream_sample_rate.load();
-      const int codec_rate = codec != nullptr ? codec->OutputSampleRate() : 0;
-      if (stream_rate != codec_rate) {
-        ESP_LOGI(kTag, "resample enabled, stream=%d codec=%d", stream_rate,
-                 codec_rate);
-      } else {
-        ESP_LOGI(kTag, "resample bypassed, rate=%d", stream_rate);
-      }
+      LogResampleMode();
     }
 
     size_t item_size = 0;
@@ -308,33 +405,7 @@ void PlaybackTask(void* /*arg*/) {
     if (item == nullptr || item_size == 0) {
       continue;
     }
-
-    const uint8_t* received = static_cast<const uint8_t*>(item);
-    int pending_size = carry_size;
-    if (carry_size > 0) {
-      std::memcpy(pending_bytes, carry_bytes, static_cast<size_t>(carry_size));
-    }
-    std::memcpy(pending_bytes + pending_size, received, item_size);
-    pending_size += static_cast<int>(item_size);
-    vRingbufferReturnItem(ring_buffer, item);
-
-    const int input_channels = stream_channels.load();
-    const int frame_bytes = input_channels * static_cast<int>(sizeof(int16_t));
-    if (frame_bytes <= 0) {
-      carry_size = 0;
-      continue;
-    }
-    const int aligned = pending_size - (pending_size % frame_bytes);
-    if (aligned > 0) {
-      WriteConverted(pending_bytes, aligned);
-    }
-    carry_size = pending_size - aligned;
-    if (carry_size > 0 && carry_size <= kMaxCarryBytes) {
-      std::memcpy(carry_bytes, pending_bytes + aligned,
-                  static_cast<size_t>(carry_size));
-    } else {
-      carry_size = 0;
-    }
+    ConvertReceived(ring_buffer, item, item_size);
   }
   playback_task = nullptr;
   vTaskDelete(nullptr);
@@ -355,12 +426,28 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
   ResetStreamState();
   seen_format_generation = format_generation.load();
   ring_buffer = xRingbufferCreate(kRingBufferBytes, RINGBUF_TYPE_BYTEBUF);
-  if (ring_buffer == nullptr) {
-    ESP_LOGE(kTag, "ring buffer create failed");
+  hold_buffer = xRingbufferCreate(kRingBufferBytes, RINGBUF_TYPE_BYTEBUF);
+  playback_mutex = xSemaphoreCreateMutex();
+  if (ring_buffer == nullptr || hold_buffer == nullptr ||
+      playback_mutex == nullptr) {
+    ESP_LOGE(kTag, "playback buffer create failed");
+    if (ring_buffer != nullptr) {
+      vRingbufferDelete(ring_buffer);
+      ring_buffer = nullptr;
+    }
+    if (hold_buffer != nullptr) {
+      vRingbufferDelete(hold_buffer);
+      hold_buffer = nullptr;
+    }
+    if (playback_mutex != nullptr) {
+      vSemaphoreDelete(playback_mutex);
+      playback_mutex = nullptr;
+    }
     codec = nullptr;
     return ESP_ERR_NO_MEM;
   }
 
+  switch_pending.store(false);
   running.store(true);
   const BaseType_t created =
       xTaskCreate(PlaybackTask, "audio_playback", kTaskStackBytes, nullptr,
@@ -370,6 +457,10 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
     running.store(false);
     vRingbufferDelete(ring_buffer);
     ring_buffer = nullptr;
+    vRingbufferDelete(hold_buffer);
+    hold_buffer = nullptr;
+    vSemaphoreDelete(playback_mutex);
+    playback_mutex = nullptr;
     codec = nullptr;
     return ESP_ERR_NO_MEM;
   }
@@ -392,23 +483,52 @@ void AudioPlaybackStop() {
     vRingbufferDelete(ring_buffer);
     ring_buffer = nullptr;
   }
+  if (hold_buffer != nullptr) {
+    vRingbufferDelete(hold_buffer);
+    hold_buffer = nullptr;
+  }
+  if (playback_mutex != nullptr) {
+    vSemaphoreDelete(playback_mutex);
+    playback_mutex = nullptr;
+  }
+  switch_pending.store(false);
   codec = nullptr;
   ResetStreamState();
 }
 
+void NormalizeFormat(int* sample_rate, int* channels) {
+  if (*sample_rate <= 0) {
+    *sample_rate = 44100;
+  }
+  if (*channels != 1 && *channels != 2) {
+    *channels = 2;
+  }
+}
+
 void AudioPlaybackSetStreamFormat(int sample_rate, int channels) {
-  if (sample_rate <= 0) {
-    sample_rate = 44100;
+  NormalizeFormat(&sample_rate, &channels);
+  const int previous_rate = stream_sample_rate.load();
+  const int previous_channels = stream_channels.load();
+  if (previous_rate == sample_rate && previous_channels == channels &&
+      !switch_pending.load()) {
+    return;
   }
-  if (channels != 1 && channels != 2) {
-    channels = 2;
+  AudioPlaybackBeginSourceSwitch(sample_rate, channels);
+}
+
+void AudioPlaybackBeginSourceSwitch(int sample_rate, int channels) {
+  NormalizeFormat(&sample_rate, &channels);
+  if (playback_mutex != nullptr) {
+    xSemaphoreTake(playback_mutex, portMAX_DELAY);
   }
-  const int previous_rate = stream_sample_rate.exchange(sample_rate);
-  const int previous_channels = stream_channels.exchange(channels);
-  if (previous_rate != sample_rate || previous_channels != channels) {
-    format_generation.fetch_add(1);
-    ESP_LOGI(kTag, "stream format rate=%d channels=%d", sample_rate, channels);
+  pending_sample_rate.store(sample_rate);
+  pending_channels.store(channels);
+  switch_pending.store(true);
+  flush_requested.store(true);
+  if (playback_mutex != nullptr) {
+    xSemaphoreGive(playback_mutex);
   }
+  ESP_LOGI(kTag, "source switch rate=%d channels=%d", sample_rate, channels);
 }
 
 esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len) {
@@ -418,7 +538,17 @@ esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len) {
   if (data == nullptr || len == 0) {
     return ESP_ERR_INVALID_ARG;
   }
-  if (xRingbufferSend(ring_buffer, data, len, 0) != pdTRUE) {
+  if (playback_mutex != nullptr) {
+    xSemaphoreTake(playback_mutex, portMAX_DELAY);
+  }
+  RingbufHandle_t target = switch_pending.load() && hold_buffer != nullptr
+                               ? hold_buffer
+                               : ring_buffer;
+  const BaseType_t sent = xRingbufferSend(target, data, len, 0);
+  if (playback_mutex != nullptr) {
+    xSemaphoreGive(playback_mutex);
+  }
+  if (sent != pdTRUE) {
     ESP_LOGW(kTag, "ring buffer full, drop %" PRIu32 " bytes", len);
     return ESP_ERR_NO_MEM;
   }

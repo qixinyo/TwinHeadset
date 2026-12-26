@@ -19,6 +19,10 @@ void AudioPlaybackStop();
 // Records the PCM format of the current A2DP stream.
 void AudioPlaybackSetStreamFormat(int sample_rate, int channels);
 
+// Drops old PCM and applies the next source format after the playback task
+// has reset converter state. Same-rate switches still isolate the two sources.
+void AudioPlaybackBeginSourceSwitch(int sample_rate, int channels);
+
 // Copies one decoded PCM packet into the playback ring buffer.
 esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len);
 

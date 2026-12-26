@@ -22,7 +22,7 @@ esp_err_t BtGapInit(void);
 // Tears down the GAP stack.
 esp_err_t BtGapDeinit(void);
 
-// Makes the device connectable and discoverable when `enable` is true.
+// Sets scan mode. Connectable in both cases; discoverable only when `enable`.
 esp_err_t BtGapSetDiscoverable(bool enable);
 // Starts inquiry for `inquiry_len` units. Zero selects the default length.
 esp_err_t BtGapStartDiscovery(uint8_t inquiry_len);
@@ -31,8 +31,13 @@ esp_err_t BtGapStopDiscovery(void);
 
 bool BtGapIsStackReady(void);
 bool BtGapIsConnected(void);
-// Copies the current peer address into `out_bda`. `out_bda` may be null.
+// Number of ACL links that completed with success.
+int BtGapAclCount(void);
+// Copies the first connected peer address into `out_bda`. `out_bda` may be
+// null.
 void BtGapGetPeerBda(esp_bd_addr_t out_bda);
+// Discoverable only while no ACL link is up. Always remains connectable.
+void BtGapRefreshScanMode(void);
 
 #ifdef __cplusplus
 }  // extern "C"

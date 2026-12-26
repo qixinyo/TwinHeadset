@@ -58,6 +58,7 @@ idf_component_register(
         esp_driver_dac
         esp_ringbuf
         bt
+        esp_timer
         nvs_flash
         esp_codec_dev
     WHOLE_ARCHIVE

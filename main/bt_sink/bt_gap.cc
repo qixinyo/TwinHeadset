@@ -20,13 +20,67 @@
 namespace twin_a2dp_sink {
 
 constexpr char kTag[] = "BtGap";
+constexpr int kMaxAclLinks = 2;
 
 namespace {
 
 bool stack_ready = false;
-bool acl_connected = false;
 bool discovering = false;
-esp_bd_addr_t peer_bda = {0};
+esp_bd_addr_t acl_peers[kMaxAclLinks] = {};
+bool acl_used[kMaxAclLinks] = {};
+
+bool BdaEqual(const uint8_t* left, const uint8_t* right) {
+  return left != nullptr && right != nullptr &&
+         memcmp(left, right, sizeof(esp_bd_addr_t)) == 0;
+}
+
+int AclCount() {
+  int count = 0;
+  for (int i = 0; i < kMaxAclLinks; ++i) {
+    if (acl_used[i]) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void AddAcl(const uint8_t* bda) {
+  if (bda == nullptr) {
+    return;
+  }
+  for (int i = 0; i < kMaxAclLinks; ++i) {
+    if (acl_used[i] && BdaEqual(acl_peers[i], bda)) {
+      return;
+    }
+  }
+  for (int i = 0; i < kMaxAclLinks; ++i) {
+    if (!acl_used[i]) {
+      memcpy(acl_peers[i], bda, sizeof(esp_bd_addr_t));
+      acl_used[i] = true;
+      return;
+    }
+  }
+}
+
+void RemoveAcl(const uint8_t* bda) {
+  if (bda == nullptr) {
+    return;
+  }
+  for (int i = 0; i < kMaxAclLinks; ++i) {
+    if (acl_used[i] && BdaEqual(acl_peers[i], bda)) {
+      memset(acl_peers[i], 0, sizeof(esp_bd_addr_t));
+      acl_used[i] = false;
+      return;
+    }
+  }
+}
+
+void ClearAcl() {
+  for (int i = 0; i < kMaxAclLinks; ++i) {
+    memset(acl_peers[i], 0, sizeof(esp_bd_addr_t));
+    acl_used[i] = false;
+  }
+}
 
 // Formats `bda` as a colon-separated address into `out`.
 void BdaToStr(const uint8_t* bda, char* out, size_t out_size) {
@@ -90,19 +144,20 @@ void GapCb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param) {
       ESP_LOGW(kTag, "SSP passkey requested by peer");
       break;
     case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
-      memcpy(peer_bda, param->acl_conn_cmpl_stat.bda, sizeof(peer_bda));
-      acl_connected = (param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS);
-      BdaToStr(peer_bda, bda_str, sizeof(bda_str));
+      BdaToStr(param->acl_conn_cmpl_stat.bda, bda_str, sizeof(bda_str));
       ESP_LOGI(kTag, "ACL connected %s status=0x%x", bda_str,
                param->acl_conn_cmpl_stat.stat);
+      if (param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS) {
+        AddAcl(param->acl_conn_cmpl_stat.bda);
+        BtGapRefreshScanMode();
+      }
       break;
     case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
-      acl_connected = false;
-      memset(peer_bda, 0, sizeof(peer_bda));
       BdaToStr(param->acl_disconn_cmpl_stat.bda, bda_str, sizeof(bda_str));
       ESP_LOGI(kTag, "ACL disconnected %s reason=0x%x", bda_str,
                param->acl_disconn_cmpl_stat.reason);
-      BtGapSetDiscoverable(true);
+      RemoveAcl(param->acl_disconn_cmpl_stat.bda);
+      BtGapRefreshScanMode();
       break;
     case ESP_BT_GAP_MODE_CHG_EVT:
       ESP_LOGI(kTag, "mode change: %d", param->mode_chg.mode);
@@ -204,7 +259,7 @@ esp_err_t BtGapDeinit(void) {
   esp_bt_controller_disable();
   esp_bt_controller_deinit();
   stack_ready = false;
-  acl_connected = false;
+  ClearAcl();
   return ESP_OK;
 }
 
@@ -213,7 +268,7 @@ esp_err_t BtGapSetDiscoverable(bool enable) {
     return esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,
                                     ESP_BT_GENERAL_DISCOVERABLE);
   }
-  // After the first peer connects, stay connectable but not discoverable.
+  // Stay connectable so a paired second device can still reconnect.
   return esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
 }
 
@@ -231,12 +286,30 @@ esp_err_t BtGapStopDiscovery(void) { return esp_bt_gap_cancel_discovery(); }
 
 bool BtGapIsStackReady(void) { return stack_ready; }
 
-bool BtGapIsConnected(void) { return acl_connected; }
+bool BtGapIsConnected(void) { return AclCount() > 0; }
+
+int BtGapAclCount(void) { return AclCount(); }
 
 void BtGapGetPeerBda(esp_bd_addr_t out_bda) {
-  if (out_bda != nullptr) {
-    memcpy(out_bda, peer_bda, sizeof(peer_bda));
+  if (out_bda == nullptr) {
+    return;
   }
+  memset(out_bda, 0, sizeof(esp_bd_addr_t));
+  for (int i = 0; i < kMaxAclLinks; ++i) {
+    if (acl_used[i]) {
+      memcpy(out_bda, acl_peers[i], sizeof(esp_bd_addr_t));
+      return;
+    }
+  }
+}
+
+void BtGapRefreshScanMode(void) {
+  if (!stack_ready) {
+    return;
+  }
+  // Hide from new inquiries once any peer is connected. A paired second
+  // device can still connect because the radio stays connectable.
+  BtGapSetDiscoverable(AclCount() == 0);
 }
 
 }  // namespace twin_a2dp_sink
