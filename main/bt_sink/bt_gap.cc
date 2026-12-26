@@ -213,8 +213,8 @@ esp_err_t BtGapSetDiscoverable(bool enable) {
     return esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,
                                     ESP_BT_GENERAL_DISCOVERABLE);
   }
-  return esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE,
-                                  ESP_BT_NON_DISCOVERABLE);
+  // After the first peer connects, stay connectable but not discoverable.
+  return esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
 }
 
 esp_err_t BtGapStartDiscovery(uint8_t inquiry_len) {
