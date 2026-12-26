@@ -8,6 +8,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 
+#include "board.h"
 #include "bt_gap.h"
 
 namespace twin_a2dp_sink {
@@ -16,6 +17,8 @@ constexpr char kTag[] = "BtAvrcp";
 constexpr int kMaxCtPeers = 2;
 constexpr uint64_t kPollPeriodUs = 500000;
 constexpr int64_t kPauseConfirmUs = 2000000;
+constexpr int kAvrcpVolumeMax = 127;
+constexpr int kCodecVolumeMax = 100;
 
 namespace {
 
@@ -246,6 +249,31 @@ void AvrcCtCb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t* param) {
   }
 }
 
+// Maps an AVRCP absolute volume in 0..127 onto the codec range 0..100.
+int CodecVolumeFromAvrcp(uint8_t volume) {
+  if (volume > kAvrcpVolumeMax) {
+    volume = kAvrcpVolumeMax;
+  }
+  return (static_cast<int>(volume) * kCodecVolumeMax) / kAvrcpVolumeMax;
+}
+
+// Applies the peer absolute volume to the speaker output.
+void ApplyPeerVolume(uint8_t volume) {
+  current_volume = volume > kAvrcpVolumeMax ? kAvrcpVolumeMax : volume;
+  AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+  if (codec == nullptr) {
+    ESP_LOGW(kTag, "volume apply skipped, codec missing");
+    return;
+  }
+  const int codec_volume = CodecVolumeFromAvrcp(current_volume);
+  esp_err_t err = codec->SetOutputVolume(codec_volume);
+  if (err != ESP_OK) {
+    ESP_LOGW(kTag, "volume apply failed avrcp=%u codec=%d: %s",
+             static_cast<unsigned>(current_volume), codec_volume,
+             esp_err_to_name(err));
+  }
+}
+
 // Handles AVRCP target connection and absolute-volume events.
 void AvrcTgCb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t* param) {
   switch (event) {
@@ -259,7 +287,7 @@ void AvrcTgCb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t* param) {
                static_cast<unsigned>(param->conn_stat.conn_hdl));
       break;
     case ESP_AVRC_TG_SET_ABSOLUTE_VOLUME_CMD_EVT:
-      current_volume = param->set_abs_vol.volume;
+      ApplyPeerVolume(param->set_abs_vol.volume);
       ESP_LOGI(kTag, "peer set volume=%u", current_volume);
       break;
     case ESP_AVRC_TG_REGISTER_NOTIFICATION_EVT:
