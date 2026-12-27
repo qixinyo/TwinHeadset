@@ -1,0 +1,179 @@
+diff --git a/components/bt/host/bluedroid/bta/av/bta_av_aact.c b/components/bt/host/bluedroid/bta/av/bta_av_aact.c
+index a6999374..eb93758f 100644
+--- a/components/bt/host/bluedroid/bta/av/bta_av_aact.c
++++ b/components/bt/host/bluedroid/bta/av/bta_av_aact.c
+@@ -1150,6 +1150,84 @@ void bta_av_open_fail_sdp(tBTA_AV_SCB *p_scb, tBTA_AV_DATA *p_data)
+ ** Returns          void
+ **
+ *******************************************************************************/
++/* Bind the peer's live signalling link to the SCB that owns the SEP chosen by
++ * Set Configuration. Incoming signalling is first placed on the lowest free
++ * link slot, which may differ from the configured SEP. The peer already owns
++ * one slot, so move that slot instead of allocating a second link for the
++ * same address. */
++static BOOLEAN bta_av_rebind_lcb_to_scb(tBTA_AV_SCB *p_scb, BD_ADDR bd_addr)
++{
++    tBTA_AV_LCB *p_lcb;
++    tBTA_AV_SCB *p_old_scb;
++    UINT8 old_idx = 0;
++    UINT8 new_idx;
++    UINT8 old_lidx;
++    UINT8 xx;
++    BOOLEAN found = FALSE;
++
++    if (p_scb == NULL || bd_addr == NULL || p_scb->hdi >= BTA_AV_NUM_LINKS) {
++        return FALSE;
++    }
++
++    new_idx = p_scb->hdi;
++    if ((bta_av_cb.conn_lcb & (1 << new_idx)) != 0 &&
++            bdcmp(bta_av_cb.lcb[new_idx].addr, bd_addr) == 0) {
++        return TRUE;
++    }
++    if ((bta_av_cb.conn_lcb & (1 << new_idx)) != 0) {
++        return FALSE;
++    }
++
++    p_lcb = bta_av_find_lcb(bd_addr, BTA_AV_LCB_FIND);
++    if (p_lcb == NULL) {
++        return FALSE;
++    }
++
++    for (xx = 0; xx < BTA_AV_NUM_LINKS; xx++) {
++        if (p_lcb == &bta_av_cb.lcb[xx]) {
++            old_idx = xx;
++            found = TRUE;
++            break;
++        }
++    }
++    if (!found || old_idx == new_idx) {
++        return found;
++    }
++
++    old_lidx = p_lcb->lidx ? p_lcb->lidx : (UINT8)(old_idx + 1);
++    bta_av_cb.lcb[new_idx] = *p_lcb;
++    bta_av_cb.lcb[new_idx].lidx = (UINT8)(new_idx + 1);
++    memset(&bta_av_cb.lcb[old_idx], 0, sizeof(tBTA_AV_LCB));
++    bta_av_cb.conn_lcb &= (UINT8)~(1 << old_idx);
++    bta_av_cb.conn_lcb |= (UINT8)(1 << new_idx);
++
++    for (xx = 0; xx < BTA_AV_NUM_RCB; xx++) {
++        if (bta_av_cb.rcb[xx].lidx == old_lidx) {
++            bta_av_cb.rcb[xx].lidx = bta_av_cb.lcb[new_idx].lidx;
++        }
++    }
++
++    p_old_scb = bta_av_cb.p_scb[old_idx];
++    if (p_old_scb != NULL) {
++        if (p_old_scb->coll_mask & BTA_AV_COLL_INC_TMR) {
++            p_scb->coll_mask |= BTA_AV_COLL_INC_TMR;
++            p_old_scb->coll_mask &= (UINT8)~BTA_AV_COLL_INC_TMR;
++        }
++        if (bta_av_is_scb_incoming(p_old_scb) || bta_av_is_scb_init(p_old_scb)) {
++            p_old_scb->state = BTA_AV_INIT_SST;
++            p_old_scb->coll_mask = 0;
++            memset(p_old_scb->peer_addr, 0, sizeof(BD_ADDR));
++        }
++    }
++    if (bta_av_cb.acp_sig_tmr.param == (UINT32)old_idx) {
++        bta_av_cb.acp_sig_tmr.param = (UINT32)new_idx;
++    }
++    bdcpy(p_scb->peer_addr, bd_addr);
++    p_scb->use_rc = TRUE;
++    APPL_TRACE_DEBUG("rebind lcb %d -> %d", old_idx, new_idx);
++    return TRUE;
++}
++
+ void bta_av_config_ind (tBTA_AV_SCB *p_scb, tBTA_AV_DATA *p_data)
+ {
+     tBTA_AV_CI_SETCONFIG setconfig;
+@@ -1173,6 +1251,15 @@ void bta_av_config_ind (tBTA_AV_SCB *p_scb, tBTA_AV_DATA *p_data)
+      * conn_lcb distinguishes that live binding from an address left behind
+      * after the signalling link itself has been freed.
+      */
++    /* The configured SEP may belong to a link slot that signalling setup did
++     * not allocate. Bind this peer's existing slot to that SEP before the
++     * occupancy check, otherwise a lone connection is rejected as in use. */
++    if (p_scb->hdi < BTA_AV_NUM_LINKS &&
++            ((bta_av_cb.conn_lcb & (1 << p_scb->hdi)) == 0 ||
++             bdcmp(bta_av_cb.lcb[p_scb->hdi].addr, p_data->str_msg.bd_addr) != 0)) {
++        bta_av_rebind_lcb_to_scb(p_scb, p_data->str_msg.bd_addr);
++    }
++
+     if (p_scb->hdi >= BTA_AV_NUM_LINKS ||
+             (bta_av_cb.conn_lcb & (1 << p_scb->hdi)) == 0 ||
+             bdcmp(bta_av_cb.lcb[p_scb->hdi].addr, p_data->str_msg.bd_addr) != 0) {
+@@ -1187,6 +1274,7 @@ void bta_av_config_ind (tBTA_AV_SCB *p_scb, tBTA_AV_DATA *p_data)
+         tBTA_AV evt;
+         memset(&evt, 0, sizeof(evt));
+         bdcpy(evt.incoming.bd_addr, p_data->str_msg.bd_addr);
++        evt.incoming.hndl = p_scb->hndl;
+         bta_av_safe_cback(BTA_AV_INCOMING_CFG_EVT, &evt);
+         p_scb->force_incoming = FALSE;
+     }
+diff --git a/components/bt/host/bluedroid/bta/include/bta/bta_av_api.h b/components/bt/host/bluedroid/bta/include/bta/bta_av_api.h
+index ba5e599f..f3f5f50f 100644
+--- a/components/bt/host/bluedroid/bta/include/bta/bta_av_api.h
++++ b/components/bt/host/bluedroid/bta/include/bta/bta_av_api.h
+@@ -518,6 +518,7 @@ typedef struct {
+ /* data associated with BTA_AV_INCOMING_CFG_EVT */
+ typedef struct {
+     BD_ADDR         bd_addr;
++    tBTA_AV_HNDL    hndl;   /* stream that accepted Set Configuration */
+ } tBTA_AV_INCOMING;
+ 
+ #if BTA_AV_CA_INCLUDED
+diff --git a/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_av.c b/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_av.c
+index 4c3e2372..bdb0c88b 100644
+--- a/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_av.c
++++ b/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_av.c
+@@ -445,6 +445,28 @@ static btc_av_cb_t *btc_av_find_cb_by_addr(const bt_bdaddr_t *bd_addr)
+ ** Returns          Pointer to the control block, NULL when all are in use
+ **
+ *******************************************************************************/
++/* Set Configuration can move an incoming link onto another stream handle.
++ * Release the control block that accepted the earlier PENDING event so it
++ * does not stay OPENING after the configured stream takes over. */
++static void btc_av_release_other_opening(btc_av_cb_t *p_keep, const bt_bdaddr_t *bd_addr)
++{
++    for (int i = 0; i < BTC_AV_MAX_CONN; i++) {
++        btc_av_cb_t *p_cb = btc_av_cb_idx(i);
++        if (p_cb == p_keep || p_cb->sm_handle == NULL) {
++            continue;
++        }
++        if (btc_sm_get_state(p_cb->sm_handle) != BTC_AV_STATE_OPENING) {
++            continue;
++        }
++        if (memcmp(&p_cb->peer_bda, bd_addr, sizeof(bt_bdaddr_t)) != 0) {
++            continue;
++        }
++        /* The signalling link stays up; only the stream handle moved. Do not
++         * report a disconnect, or the application would drop this peer. */
++        btc_sm_change_state(p_cb->sm_handle, BTC_AV_STATE_IDLE);
++    }
++}
++
+ static btc_av_cb_t *btc_av_acquire_cb(const bt_bdaddr_t *bd_addr)
+ {
+     btc_av_cb_t *p_cb = btc_av_find_cb_by_addr(bd_addr);
+@@ -989,6 +1011,7 @@ static BOOLEAN btc_av_state_idle_handler(btc_sm_event_t event, void *p_data, voi
+              * can be handled in the correct state, but MUST NOT call BTA_AvOpen() here to avoid
+              * restarting discovery/open procedure while config is already in progress. */
+             bdcpy(p_cb->peer_bda.address, ((tBTA_AV *)p_data)->incoming.bd_addr);
++            btc_av_release_other_opening(p_cb, &p_cb->peer_bda);
+             btc_sm_change_state(p_cb->sm_handle, BTC_AV_STATE_OPENING);
+         }
+         break;
+@@ -3375,6 +3398,12 @@ static btc_av_cb_t *btc_av_route_cb_event(uint8_t act, tBTA_AV *p_data)
+         return p_cb;
+ 
+     case BTA_AV_INCOMING_CFG_EVT:
++        if (p_data->incoming.hndl != 0) {
++            p_cb = btc_av_find_cb_by_hndl(p_data->incoming.hndl);
++            if (p_cb != NULL) {
++                return p_cb;
++            }
++        }
+         bdcpy(bd_addr.address, p_data->incoming.bd_addr);
+         return btc_av_acquire_cb(&bd_addr);
+ 
