@@ -24,7 +24,8 @@ constexpr int kRingBufferBytes = 16 * 1024;
 constexpr int kReceiveBytes = 1024;
 constexpr int kTaskStackBytes = 8192;
 constexpr int kTaskPriority = 12;
-constexpr int kResampleLogInterval = 50;
+// Written chunks between two progress logs, about 8 s at 48 kHz.
+constexpr uint32_t kProgressLogChunks = 1800;
 constexpr int kReceiveTimeoutMs = 20;
 constexpr int kMaxOutputSamples = 8192;
 constexpr int kMaxCarryBytes = 4;
@@ -45,9 +46,6 @@ std::atomic<int> pending_channels{2};
 std::atomic<uint32_t> format_generation{0};
 bool warned_unsupported = false;
 uint32_t convert_chunks = 0;
-uint32_t convert_in_frames = 0;
-uint32_t convert_out_samples = 0;
-uint32_t written_samples = 0;
 
 // Converts stream PCM into the sample rate and channel count expected by
 // the bound codec.
@@ -185,9 +183,6 @@ void ResetStreamState() {
   carry_size = 0;
   warned_unsupported = false;
   convert_chunks = 0;
-  convert_in_frames = 0;
-  convert_out_samples = 0;
-  written_samples = 0;
 }
 
 void DrainRingBuffer(RingbufHandle_t buffer) {
@@ -299,15 +294,9 @@ void WriteConverted(const uint8_t* data, int bytes) {
       return;
     }
     ++convert_chunks;
-    convert_in_frames += static_cast<uint32_t>(chunk_frames);
-    convert_out_samples += static_cast<uint32_t>(produced);
-    written_samples += static_cast<uint32_t>(produced);
-    if (convert_chunks == 1 || (convert_chunks % kResampleLogInterval) == 0) {
-      ESP_LOGI(kTag,
-               "playback %d -> %d chunks=%" PRIu32 " in_frames=%" PRIu32
-               " out_samples=%" PRIu32 " written=%" PRIu32 " last=%d",
-               input_rate, output_rate, convert_chunks, convert_in_frames,
-               convert_out_samples, written_samples, produced);
+    if (convert_chunks == 1 || (convert_chunks % kProgressLogChunks) == 0) {
+      ESP_LOGI(kTag, "playback %d -> %d size=%d", input_rate, output_rate,
+               produced);
     }
     frame_offset += chunk_frames;
   }

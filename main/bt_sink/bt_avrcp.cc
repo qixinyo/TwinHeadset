@@ -1,12 +1,14 @@
 #include "bt_avrcp.h"
 
-#include <stdint.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 #include <esp_a2dp_api.h>
 #include <esp_avrc_api.h>
+#include <esp_bt_defs.h>
 #include <esp_err.h>
 #include <esp_log.h>
-#include <esp_timer.h>
 
 #include "board.h"
 #include "bt_gap.h"
@@ -15,8 +17,6 @@ namespace twin_a2dp_sink {
 
 constexpr char kTag[] = "BtAvrcp";
 constexpr int kMaxCtPeers = 2;
-constexpr uint64_t kPollPeriodUs = 500000;
-constexpr int64_t kPauseConfirmUs = 2000000;
 constexpr int kAvrcpVolumeMax = 127;
 constexpr int kCodecVolumeMax = 100;
 
@@ -24,13 +24,10 @@ namespace {
 
 struct CtPeer {
   bool used = false;
-  bool playback_valid = false;
-  // After a local pause, PLAYING is ignored until the peer reports a
-  // non-playing status. A later PLAYING edge is then a new start.
-  bool paused_pending = false;
-  int64_t paused_us = 0;
-  uint8_t playback = 0xff;
   esp_a2d_conn_hdl_t conn_hdl = ESP_A2D_INVALID_CONN_HDL;
+  esp_bd_addr_t bda = {0};
+  bool volume_valid = false;
+  uint8_t volume = 0;
 };
 
 bool inited = false;
@@ -39,9 +36,9 @@ bool tg_connected = false;
 uint8_t tl = 0;
 uint8_t current_volume = 64;
 esp_a2d_conn_hdl_t conn_hdl = ESP_A2D_INVALID_CONN_HDL;
+// Peer being played, see BtAvrcpSetOutputPeer().
+esp_a2d_conn_hdl_t output_hdl = ESP_A2D_INVALID_CONN_HDL;
 CtPeer ct_peers[kMaxCtPeers];
-BtAvrcpPlaybackCb playback_cb = nullptr;
-esp_timer_handle_t poll_timer = nullptr;
 
 // Returns the next AVRCP transaction label.
 uint8_t NextTl(void) {
@@ -49,13 +46,56 @@ uint8_t NextTl(void) {
   return tl;
 }
 
+void BdaToStr(const uint8_t* bda, char* out, size_t out_size) {
+  if (bda == nullptr || out == nullptr || out_size < 18) {
+    return;
+  }
+  snprintf(out, out_size, "%02x:%02x:%02x:%02x:%02x:%02x", bda[0], bda[1],
+           bda[2], bda[3], bda[4], bda[5]);
+}
+
+bool BdaEqual(const uint8_t* left, const uint8_t* right) {
+  return left != nullptr && right != nullptr &&
+         memcmp(left, right, sizeof(esp_bd_addr_t)) == 0;
+}
+
+bool BdaIsZero(const uint8_t* bda) {
+  const uint8_t zero[sizeof(esp_bd_addr_t)] = {0};
+  return bda == nullptr || memcmp(bda, zero, sizeof(esp_bd_addr_t)) == 0;
+}
+
 CtPeer* FindCtPeer(esp_a2d_conn_hdl_t handle) {
+  if (handle == ESP_A2D_INVALID_CONN_HDL) {
+    return nullptr;
+  }
   for (int i = 0; i < kMaxCtPeers; ++i) {
     if (ct_peers[i].used && ct_peers[i].conn_hdl == handle) {
       return &ct_peers[i];
     }
   }
   return nullptr;
+}
+
+CtPeer* FindCtPeerByBda(const uint8_t* bda) {
+  if (BdaIsZero(bda)) {
+    return nullptr;
+  }
+  for (int i = 0; i < kMaxCtPeers; ++i) {
+    if (ct_peers[i].used && BdaEqual(ct_peers[i].bda, bda)) {
+      return &ct_peers[i];
+    }
+  }
+  return nullptr;
+}
+
+// Resolves the CT peer for a disconnect event. The stack may report handle 0
+// after A2DP has already dropped, while remote_bda is still valid.
+CtPeer* FindCtPeerForDisconnect(esp_a2d_conn_hdl_t handle, const uint8_t* bda) {
+  CtPeer* peer = FindCtPeer(handle);
+  if (peer != nullptr) {
+    return peer;
+  }
+  return FindCtPeerByBda(bda);
 }
 
 void RefreshCtConnected() {
@@ -70,75 +110,48 @@ void RefreshCtConnected() {
   conn_hdl = ESP_A2D_INVALID_CONN_HDL;
 }
 
-void EnsureCtPeer(esp_a2d_conn_hdl_t handle) {
-  if (handle == ESP_A2D_INVALID_CONN_HDL || FindCtPeer(handle) != nullptr) {
+void EnsureCtPeer(esp_a2d_conn_hdl_t handle, const uint8_t* bda) {
+  if (handle == ESP_A2D_INVALID_CONN_HDL) {
     return;
   }
-  for (int i = 0; i < kMaxCtPeers; ++i) {
-    if (!ct_peers[i].used) {
-      ct_peers[i].used = true;
-      ct_peers[i].conn_hdl = handle;
-      return;
+  CtPeer* peer = FindCtPeer(handle);
+  if (peer == nullptr) {
+    peer = FindCtPeerByBda(bda);
+  }
+  if (peer == nullptr) {
+    for (int i = 0; i < kMaxCtPeers; ++i) {
+      if (!ct_peers[i].used) {
+        peer = &ct_peers[i];
+        break;
+      }
     }
+  }
+  if (peer == nullptr) {
+    return;
+  }
+  peer->used = true;
+  peer->conn_hdl = handle;
+  if (!BdaIsZero(bda)) {
+    memcpy(peer->bda, bda, sizeof(peer->bda));
   }
 }
 
-void ClearCtPeer(esp_a2d_conn_hdl_t handle) {
-  CtPeer* peer = FindCtPeer(handle);
+void ClearCtPeer(CtPeer* peer) {
   if (peer != nullptr) {
     *peer = CtPeer{};
   }
 }
 
-void MarkPauseSent(esp_a2d_conn_hdl_t handle) {
-  CtPeer* peer = FindCtPeer(handle);
+// Clears one CT peer and returns the handle that was actually removed.
+esp_a2d_conn_hdl_t ClearCtPeerForDisconnect(esp_a2d_conn_hdl_t handle,
+                                           const uint8_t* bda) {
+  CtPeer* peer = FindCtPeerForDisconnect(handle, bda);
   if (peer == nullptr) {
-    return;
+    return handle;
   }
-  // Pause is not confirmed until the peer reports a non-playing status.
-  peer->paused_pending = true;
-  peer->paused_us = esp_timer_get_time();
-}
-
-void ClearPausePending(esp_a2d_conn_hdl_t handle) {
-  CtPeer* peer = FindCtPeer(handle);
-  if (peer != nullptr) {
-    peer->paused_pending = false;
-  }
-}
-
-void NotifyPlayback(esp_a2d_conn_hdl_t handle, uint8_t playback) {
-  CtPeer* peer = FindCtPeer(handle);
-  if (peer != nullptr && peer->paused_pending) {
-    if (playback == ESP_AVRC_PLAYBACK_PLAYING) {
-      const int64_t age_us = esp_timer_get_time() - peer->paused_us;
-      if (age_us < kPauseConfirmUs) {
-        // Stale PLAYING right after pause must not reverse the new source.
-        return;
-      }
-      // Pause was not confirmed. A later PLAYING is treated as a new start
-      // so the second phone play is not swallowed forever.
-      ESP_LOGW(kTag, "pause unconfirmed handle=%u, accept playing",
-               static_cast<unsigned>(handle));
-    }
-    peer->paused_pending = false;
-  }
-  const bool changed =
-      peer == nullptr || !peer->playback_valid || peer->playback != playback;
-  if (peer != nullptr) {
-    peer->playback_valid = true;
-    peer->playback = playback;
-  }
-  if (changed) {
-    ESP_LOGI(kTag, "playback handle=%u status=%u",
-             static_cast<unsigned>(handle), playback);
-  }
-  // Unchanged PLAYING is forwarded so the sink can retry Play for the
-  // already selected source. The sink ignores it for source switching.
-  if (playback_cb != nullptr &&
-      (changed || playback == ESP_AVRC_PLAYBACK_PLAYING)) {
-    playback_cb(handle, playback);
-  }
+  const esp_a2d_conn_hdl_t cleared_hdl = peer->conn_hdl;
+  ClearCtPeer(peer);
+  return cleared_hdl;
 }
 
 // Sends a press-and-release passthrough command for `key_code`.
@@ -171,77 +184,33 @@ esp_err_t SendPassthrough(uint8_t key_code) {
   return SendPassthroughByHandle(conn_hdl, key_code);
 }
 
-void QueryPlayStatus(esp_a2d_conn_hdl_t handle) {
-  esp_err_t err =
-      esp_avrc_ct_send_get_play_status_cmd_by_handle(handle, NextTl());
-  if (err != ESP_OK) {
-    ESP_LOGW(kTag, "play status query handle=%u failed: %s",
-             static_cast<unsigned>(handle), esp_err_to_name(err));
-  }
-}
-
-void PollPlayStatus(void* /*arg*/) {
-  for (int i = 0; i < kMaxCtPeers; ++i) {
-    if (ct_peers[i].used) {
-      QueryPlayStatus(ct_peers[i].conn_hdl);
-    }
-  }
-}
-
 // Handles AVRCP controller connection and response events.
 void AvrcCtCb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t* param) {
   switch (event) {
-    case ESP_AVRC_CT_CONNECTION_STATE_EVT:
+    case ESP_AVRC_CT_CONNECTION_STATE_EVT: {
+      char bda_str[18] = {0};
+      BdaToStr(param->conn_stat.remote_bda, bda_str, sizeof(bda_str));
+      esp_a2d_conn_hdl_t logged_hdl = param->conn_stat.conn_hdl;
       if (param->conn_stat.connected) {
-        EnsureCtPeer(param->conn_stat.conn_hdl);
-        conn_hdl = param->conn_stat.conn_hdl;
-        esp_avrc_ct_send_get_rn_capabilities_cmd_by_handle(
-            param->conn_stat.conn_hdl, NextTl());
+        EnsureCtPeer(param->conn_stat.conn_hdl, param->conn_stat.remote_bda);
+        if (param->conn_stat.conn_hdl != ESP_A2D_INVALID_CONN_HDL) {
+          conn_hdl = param->conn_stat.conn_hdl;
+        }
       } else {
-        ClearCtPeer(param->conn_stat.conn_hdl);
+        logged_hdl = ClearCtPeerForDisconnect(param->conn_stat.conn_hdl,
+                                              param->conn_stat.remote_bda);
       }
       RefreshCtConnected();
-      ESP_LOGI(kTag, "CT %s handle=%u",
+      ESP_LOGI(kTag, "CT %s handle=%u [%s]",
                param->conn_stat.connected ? "connected" : "disconnected",
-               static_cast<unsigned>(param->conn_stat.conn_hdl));
+               static_cast<unsigned>(logged_hdl), bda_str);
       break;
+    }
     case ESP_AVRC_CT_PASSTHROUGH_RSP_EVT:
       ESP_LOGI(kTag, "passthrough rsp handle=%u key=0x%x state=%d rsp=%d",
                static_cast<unsigned>(param->psth_rsp.conn_hdl),
                param->psth_rsp.key_code, param->psth_rsp.key_state,
                param->psth_rsp.rsp_code);
-      break;
-    case ESP_AVRC_CT_GET_RN_CAPABILITIES_RSP_EVT: {
-      const bool supported = esp_avrc_rn_evt_bit_mask_operation(
-          ESP_AVRC_BIT_MASK_OP_TEST, &param->get_rn_caps_rsp.evt_set,
-          ESP_AVRC_RN_PLAY_STATUS_CHANGE);
-      ESP_LOGI(kTag, "rn cap handle=%u play_status=%d",
-               static_cast<unsigned>(param->get_rn_caps_rsp.conn_hdl),
-               supported ? 1 : 0);
-      if (supported) {
-        esp_avrc_ct_send_register_notification_cmd_by_handle(
-            param->get_rn_caps_rsp.conn_hdl, NextTl(),
-            ESP_AVRC_RN_PLAY_STATUS_CHANGE, 0);
-      }
-      QueryPlayStatus(param->get_rn_caps_rsp.conn_hdl);
-      break;
-    }
-    case ESP_AVRC_CT_CHANGE_NOTIFY_EVT:
-      ESP_LOGI(kTag, "notify handle=%u event=%d playback=%u",
-               static_cast<unsigned>(param->change_ntf.conn_hdl),
-               param->change_ntf.event_id,
-               param->change_ntf.event_parameter.playback);
-      if (param->change_ntf.event_id == ESP_AVRC_RN_PLAY_STATUS_CHANGE) {
-        NotifyPlayback(param->change_ntf.conn_hdl,
-                       param->change_ntf.event_parameter.playback);
-        esp_avrc_ct_send_register_notification_cmd_by_handle(
-            param->change_ntf.conn_hdl, NextTl(),
-            ESP_AVRC_RN_PLAY_STATUS_CHANGE, 0);
-      }
-      break;
-    case ESP_AVRC_CT_PLAY_STATUS_RSP_EVT:
-      NotifyPlayback(param->play_status_rsp.conn_hdl,
-                     param->play_status_rsp.play_status);
       break;
     default:
       ESP_LOGD(kTag, "CT event %d", event);
@@ -274,27 +243,73 @@ void ApplyPeerVolume(uint8_t volume) {
   }
 }
 
+// Remembers the volume of one peer and applies it if that peer is played.
+void HandlePeerVolume(esp_a2d_conn_hdl_t handle, uint8_t volume) {
+  CtPeer* peer = FindCtPeer(handle);
+  if (peer != nullptr) {
+    peer->volume = volume;
+    peer->volume_valid = true;
+  }
+  const bool apply = handle == ESP_A2D_INVALID_CONN_HDL ||
+                     output_hdl == ESP_A2D_INVALID_CONN_HDL ||
+                     handle == output_hdl;
+  if (apply) {
+    ApplyPeerVolume(volume);
+  }
+  ESP_LOGI(kTag, "peer handle=%u set volume=%u%s",
+           static_cast<unsigned>(handle), static_cast<unsigned>(volume),
+           apply ? "" : " (saved, not playing)");
+}
+
 // Handles AVRCP target connection and absolute-volume events.
 void AvrcTgCb(esp_avrc_tg_cb_event_t event, esp_avrc_tg_cb_param_t* param) {
   switch (event) {
-    case ESP_AVRC_TG_CONNECTION_STATE_EVT:
-      tg_connected = param->conn_stat.connected;
-      if (tg_connected) {
-        conn_hdl = param->conn_stat.conn_hdl;
+    case ESP_AVRC_TG_CONNECTION_STATE_EVT: {
+      char bda_str[18] = {0};
+      BdaToStr(param->conn_stat.remote_bda, bda_str, sizeof(bda_str));
+      esp_a2d_conn_hdl_t logged_hdl = param->conn_stat.conn_hdl;
+      if (logged_hdl == ESP_A2D_INVALID_CONN_HDL) {
+        CtPeer* peer = FindCtPeerByBda(param->conn_stat.remote_bda);
+        if (peer != nullptr) {
+          logged_hdl = peer->conn_hdl;
+        }
       }
-      ESP_LOGI(kTag, "TG %s handle=%u",
-               tg_connected ? "connected" : "disconnected",
-               static_cast<unsigned>(param->conn_stat.conn_hdl));
+      if (param->conn_stat.connected) {
+        tg_connected = true;
+        if (logged_hdl != ESP_A2D_INVALID_CONN_HDL) {
+          conn_hdl = logged_hdl;
+        }
+      } else {
+        // TG teardown is per peer. Keep the remaining source if the other
+        // device is still CT-connected.
+        ClearCtPeerForDisconnect(param->conn_stat.conn_hdl,
+                                 param->conn_stat.remote_bda);
+        RefreshCtConnected();
+        tg_connected = ct_connected;
+      }
+      ESP_LOGI(kTag, "TG %s handle=%u [%s]",
+               param->conn_stat.connected ? "connected" : "disconnected",
+               static_cast<unsigned>(logged_hdl), bda_str);
       break;
+    }
     case ESP_AVRC_TG_SET_ABSOLUTE_VOLUME_CMD_EVT:
-      ApplyPeerVolume(param->set_abs_vol.volume);
-      ESP_LOGI(kTag, "peer set volume=%u", current_volume);
+      HandlePeerVolume(param->set_abs_vol.conn_hdl, param->set_abs_vol.volume);
       break;
     case ESP_AVRC_TG_REGISTER_NOTIFICATION_EVT:
       if (param->reg_ntf.event_id == ESP_AVRC_RN_VOLUME_CHANGE) {
+        const esp_a2d_conn_hdl_t vol_hdl =
+            param->reg_ntf.conn_hdl != ESP_A2D_INVALID_CONN_HDL
+                ? param->reg_ntf.conn_hdl
+                : conn_hdl;
+        if (vol_hdl == ESP_A2D_INVALID_CONN_HDL) {
+          break;
+        }
         esp_avrc_rn_param_t rn_param = {};
-        rn_param.volume = current_volume;
-        esp_avrc_tg_send_rn_rsp_by_handle(conn_hdl, ESP_AVRC_RN_VOLUME_CHANGE,
+        const CtPeer* peer = FindCtPeer(vol_hdl);
+        rn_param.volume = peer != nullptr && peer->volume_valid
+                              ? peer->volume
+                              : current_volume;
+        esp_avrc_tg_send_rn_rsp_by_handle(vol_hdl, ESP_AVRC_RN_VOLUME_CHANGE,
                                           ESP_AVRC_RN_RSP_INTERIM, &rn_param);
       }
       break;
@@ -341,22 +356,6 @@ esp_err_t BtAvrcpInit(void) {
     return err;
   }
 
-  const esp_timer_create_args_t timer_args = {
-      .callback = PollPlayStatus,
-      .arg = nullptr,
-      .dispatch_method = ESP_TIMER_TASK,
-      .name = "avrcp_poll",
-      .skip_unhandled_events = true,
-  };
-  err = esp_timer_create(&timer_args, &poll_timer);
-  if (err != ESP_OK) {
-    return err;
-  }
-  err = esp_timer_start_periodic(poll_timer, kPollPeriodUs);
-  if (err != ESP_OK) {
-    return err;
-  }
-
   inited = true;
   ESP_LOGI(kTag, "AVRCP CT/TG ready");
   return ESP_OK;
@@ -366,17 +365,11 @@ esp_err_t BtAvrcpDeinit(void) {
   if (!inited) {
     return ESP_OK;
   }
-  if (poll_timer != nullptr) {
-    esp_timer_stop(poll_timer);
-    esp_timer_delete(poll_timer);
-    poll_timer = nullptr;
-  }
   esp_avrc_ct_deinit();
   esp_avrc_tg_deinit();
   inited = false;
   ct_connected = false;
   tg_connected = false;
-  playback_cb = nullptr;
   for (int i = 0; i < kMaxCtPeers; ++i) {
     ct_peers[i] = CtPeer{};
   }
@@ -396,9 +389,6 @@ esp_err_t BtAvrcpPlayByHandle(uint16_t conn_hdl) {
              esp_err_to_name(err));
   } else {
     ESP_LOGI(kTag, "play sent handle=%u", static_cast<unsigned>(conn_hdl));
-    // A new Play cancels the stale-PLAYING filter so an immediate replay
-    // is not swallowed.
-    ClearPausePending(conn_hdl);
   }
   return err;
 }
@@ -410,12 +400,25 @@ esp_err_t BtAvrcpPauseByHandle(uint16_t conn_hdl) {
              static_cast<unsigned>(conn_hdl), esp_err_to_name(err));
   } else {
     ESP_LOGI(kTag, "pause sent handle=%u", static_cast<unsigned>(conn_hdl));
-    MarkPauseSent(conn_hdl);
   }
   return err;
 }
 
-void BtAvrcpSetPlaybackCallback(BtAvrcpPlaybackCb cb) { playback_cb = cb; }
+void BtAvrcpClearPeer(uint16_t handle) {
+  ClearCtPeer(FindCtPeer(handle));
+  RefreshCtConnected();
+}
+
+void BtAvrcpSetOutputPeer(uint16_t handle) {
+  if (output_hdl == handle) {
+    return;
+  }
+  output_hdl = handle;
+  const CtPeer* peer = FindCtPeer(handle);
+  if (peer != nullptr && peer->volume_valid) {
+    ApplyPeerVolume(peer->volume);
+  }
+}
 
 esp_err_t BtAvrcpNext(void) { return SendPassthrough(ESP_AVRC_PT_CMD_FORWARD); }
 

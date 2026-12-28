@@ -25,10 +25,14 @@ esp_err_t BtAvrcpPause(void);
 // connection event.
 esp_err_t BtAvrcpPlayByHandle(uint16_t conn_hdl);
 esp_err_t BtAvrcpPauseByHandle(uint16_t conn_hdl);
-// Called when a peer reports AVRCP playback status. `playback` uses
-// esp_avrc_playback_stat_t values.
-typedef void (*BtAvrcpPlaybackCb)(uint16_t conn_hdl, uint8_t playback);
-void BtAvrcpSetPlaybackCallback(BtAvrcpPlaybackCb cb);
+// Forgets the AVRCP peer of one A2DP handle. Called when A2DP disconnects,
+// because a later AVRCP disconnect callback can report handle 0 after the
+// stack has already dropped the address-to-handle mapping.
+void BtAvrcpClearPeer(uint16_t conn_hdl);
+// Selects the A2DP peer whose absolute volume drives the speaker. The volume
+// of any other peer is only remembered until that peer is selected. Handle 0
+// means no selection, and then every peer may set the volume.
+void BtAvrcpSetOutputPeer(uint16_t conn_hdl);
 esp_err_t BtAvrcpNext(void);
 esp_err_t BtAvrcpPrev(void);
 esp_err_t BtAvrcpVolumeUp(void);

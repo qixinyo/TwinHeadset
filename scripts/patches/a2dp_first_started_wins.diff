@@ -1,0 +1,324 @@
+diff --git a/components/bt/host/bluedroid/api/include/api/esp_a2dp_api.h b/components/bt/host/bluedroid/api/include/api/esp_a2dp_api.h
+index 640e207a..d488fff0 100644
+--- a/components/bt/host/bluedroid/api/include/api/esp_a2dp_api.h
++++ b/components/bt/host/bluedroid/api/include/api/esp_a2dp_api.h
+@@ -725,8 +725,9 @@ esp_err_t esp_a2d_sink_get_active_device(void);
+ /**
+  *
+  * @brief           Choose which connected device gets rendered. The device only has to be
+- *                  connected; it does not have to be streaming. Any previously rendered stream is
+- *                  suspended. If the target is idle, AVRCP Play is sent so it can start.
++ *                  connected; it does not have to be streaming. A previously rendered stream is
++ *                  neither paused nor suspended, its media packets are discarded. If the target
++ *                  is idle, AVRCP Play is sent so it can start.
+  *                  ESP_A2D_SNK_ACTIVE_DEVICE_EVT is reported on both success and failure:
+  *                  check param->a2d_snk_active_device.status. This API must be called
+  *                  after esp_a2d_sink_init() and before esp_a2d_sink_deinit().
+@@ -734,20 +735,17 @@ esp_err_t esp_a2d_sink_get_active_device(void);
+  * @param[in]       conn_hdl: connection handle of the device to render, reported in
+  *                  ESP_A2D_CONNECTION_STATE_EVT
+  *
+- * @note            With more than one source connected, this API uses AVRCP Controller
+- *                  passthrough commands (Pause on the previously rendered device, Play on an
+- *                  idle target) so the phones stop and start their players. Initialize AVRCP
+- *                  with esp_avrc_ct_init() before esp_a2d_sink_init(). If AVRCP is not initialized,
+- *                  those commands are silently skipped and only a local A2DP Suspend is sent;
+- *                  the previously streaming phone may look like it is still playing.
++ * @note            Play on an idle target uses an AVRCP Controller passthrough command.
++ *                  Initialize AVRCP with esp_avrc_ct_init() before esp_a2d_sink_init(). If AVRCP
++ *                  is not initialized, that command is silently skipped.
+  *
+  * @note            If @p conn_hdl is not ESP_A2D_INVALID_CONN_HDL but does not match a
+  *                  connected peer, this function still returns ESP_OK. Failure is
+  *                  reported in ESP_A2D_SNK_ACTIVE_DEVICE_EVT.
+  *
+- * @note            When a stack Play/Pause pair for the target, or for the device
+- *                  that would be suspended, is still outstanding, the event status
+- *                  is ESP_BT_STATUS_BUSY and the current selection is unchanged.
++ * @note            When a stack Play/Pause pair for an idle target is still
++ *                  outstanding, the event status is ESP_BT_STATUS_BUSY and the
++ *                  current selection is unchanged.
+  *                  Retry the call after that pair completes, about one second.
+  *
+  * @return
+diff --git a/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_av.c b/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_av.c
+index bdb0c88b..5c884a22 100644
+--- a/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_av.c
++++ b/components/bt/host/bluedroid/btc/profile/std/a2dp/btc_av.c
+@@ -102,10 +102,7 @@ typedef enum {
+ #define BTC_AV_SBC_ALLOC_MTHD_ALL   (ESP_A2D_SBC_CIE_ALLOC_MTHD_SNR | \
+                                      ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS)
+ #define BTC_AV_M24_CH_1_2           (ESP_A2D_M24_CIE_CH_1 | ESP_A2D_M24_CIE_CH_2)
+-/* Some phones re-Start shortly after a sink-initiated Pause/Suspend. While
+- * another source is already rendered, suppress that bounce so the two peers
+- * cannot ping-pong and end up both suspended. */
+-#define BTC_AV_DISPLACE_COOLDOWN_MS       1000
++
+ 
+ /*****************************************************************************
+ **  Local type definitions
+@@ -125,8 +122,6 @@ typedef struct {
+      * can be re-configured when this connection becomes the active one. */
+     UINT8   codec_info[AVDT_CODEC_SIZE];
+     BOOLEAN codec_info_valid;
+-    /* osi boot-time ms when this peer was displaced; 0 = not in cooldown */
+-    UINT32  displace_ms;
+ #endif /* BTC_AV_SINK_INCLUDED */
+ #if BTC_AV_SRC_INCLUDED
+     osi_alarm_t *tle_av_open_on_rc;
+@@ -698,88 +693,17 @@ static void btc_av_set_active(btc_av_cb_t *p_cb, BOOLEAN force)
+ 
+ /*******************************************************************************
+ **
+-** Function         btc_av_mark_displaced
+-**
+-** Description      Remember when a peer was forced off the rendered path so a
+-**                  quick spurious re-Start can be suppressed.
+-**
+-** Returns          void
+-**
+-*******************************************************************************/
+-static void btc_av_mark_displaced(btc_av_cb_t *p_cb)
+-{
+-    if (p_cb == NULL) {
+-        return;
+-    }
+-    p_cb->displace_ms = osi_time_get_os_boottime_ms();
+-    if (p_cb->displace_ms == 0) {
+-        p_cb->displace_ms = 1;
+-    }
+-}
+-
+-/*******************************************************************************
+-**
+-** Function         btc_av_in_displace_cooldown
+-**
+-** Description      TRUE when this peer was displaced recently enough that its
+-**                  Start should not steal the rendered path back.
+-**
+-** Returns          BOOLEAN
+-**
+-*******************************************************************************/
+-static BOOLEAN btc_av_in_displace_cooldown(btc_av_cb_t *p_cb)
+-{
+-    UINT32 now;
+-    UINT32 elapsed;
+-
+-    if (p_cb == NULL || p_cb->displace_ms == 0) {
+-        return FALSE;
+-    }
+-    now = osi_time_get_os_boottime_ms();
+-    elapsed = now - p_cb->displace_ms;
+-    return (elapsed < BTC_AV_DISPLACE_COOLDOWN_MS);
+-}
+-
+-/*******************************************************************************
+-**
+-** Function         btc_av_suspend_stream
+-**
+-** Description      Ask a started peer to stop sending media: AVRCP Pause (when
+-**                  CT is available) plus a local AVDT Suspend. The peer stays
+-**                  connected so it can resume later without reconnecting.
+-**
+-** Returns          void
+-**
+-*******************************************************************************/
+-static void btc_av_suspend_stream(btc_av_cb_t *p_cb)
+-{
+-    if (p_cb == NULL || p_cb->sm_handle == NULL) {
+-        return;
+-    }
+-    if (btc_sm_get_state(p_cb->sm_handle) != BTC_AV_STATE_STARTED) {
+-        return;
+-    }
+-    btc_av_mark_displaced(p_cb);
+-    /* Prefer Pause so the phone UI also stops; Suspend stops the RF stream.
+-     * Some phones still bounce with a Start after this pair of commands — the
+-     * displace cooldown in btc_av_arbitrate_on_start absorbs that. */
+-    btc_rc_pause_peer(p_cb->peer_bda.address);
+-    btc_sm_dispatch(p_cb->sm_handle, BTC_AV_SUSPEND_STREAM_REQ_EVT, NULL);
+-}
+-
+-/*******************************************************************************
+-**
+-** Function         btc_av_take_over_active
++** Function         btc_av_switch_active
+ **
+-** Description      Make p_cb the rendered stream and suspend the previously
+-**                  active one. Switching the active index first prevents the
+-**                  subsequent Suspend path from clearing the new active via
+-**                  btc_av_arbitrate_on_stop.
++** Description      Make p_cb the rendered stream. The previous one is left
++**                  alone: no Pause and no Suspend is sent, its packets are
++**                  just discarded. Some phones never send Start again after
++**                  the sink suspended them, or bounce right back with one.
+ **
+ ** Returns          void
+ **
+ *******************************************************************************/
+-static void btc_av_take_over_active(btc_av_cb_t *p_cb, BOOLEAN force)
++static void btc_av_switch_active(btc_av_cb_t *p_cb, BOOLEAN force)
+ {
+     btc_av_cb_t *p_prev = btc_av_active_cb();
+ 
+@@ -788,68 +712,40 @@ static void btc_av_take_over_active(btc_av_cb_t *p_cb, BOOLEAN force)
+     }
+ 
+     if (p_prev != NULL) {
+-        BTC_TRACE_WARNING("h:0x%x takes over from h:0x%x, suspending previous",
+-                          p_cb->bta_handle, p_prev->bta_handle);
+-        /* drop whatever is still queued from the stream being displaced */
++        BTC_TRACE_WARNING("rendered stream h:0x%x -> h:0x%x",
++                          p_prev->bta_handle, p_cb->bta_handle);
++        /* drop whatever is still queued from the previous stream */
+         btc_a2dp_sink_set_rx_flush(TRUE);
+         btc_a2dp_on_stopped(NULL);
+-#if BTC_A2DP_AUDIO_STATS
+-        btc_a2dp_audio_stats_stop(p_prev->bta_handle);
+-#endif
+         btc_av_common.active_idx = BTC_AV_IDX_INVALID;
+     }
+-    p_cb->displace_ms = 0;
+     btc_av_set_active(p_cb, force);
+-
+-    if (p_prev != NULL) {
+-        btc_av_suspend_stream(p_prev);
+-    }
+ }
+ 
+ /*******************************************************************************
+ **
+ ** Function         btc_av_arbitrate_on_start
+ **
+-** Description      A stream just started. The most recently started source
+-**                  becomes the rendered one; any previously active source is
+-**                  suspended so it stops sending media over the air. Keeping
+-**                  both streams STARTED would contend for ACL bandwidth and
+-**                  cause audible glitches on the rendered path.
++** Description      A stream just started. The source that is already streaming
++**                  keeps the rendered path; the new one is accepted but stays
++**                  silent until btc_av_arbitrate_on_stop hands the path over.
++**                  A selected source that is not streaming does not hold it.
+ **
+-** Returns          TRUE when this Start is accepted and the SM may enter
+-**                  STARTED. FALSE when the Start is suppressed: the caller
+-**                  must stay in OPENED and must not report AUDIO_STATE_STARTED.
++** Returns          void
+ **
+ *******************************************************************************/
+-static BOOLEAN btc_av_arbitrate_on_start(btc_av_cb_t *p_cb)
++static void btc_av_arbitrate_on_start(btc_av_cb_t *p_cb)
+ {
+     btc_av_cb_t *p_active = btc_av_active_cb();
+ 
+-    /* Hold the rendered path when:
+-     * - this peer was just displaced and is bouncing with a quick re-Start, or
+-     * - the application selected another connected peer that has not started
+-     *   yet. */
+-    if (p_active != NULL && p_active != p_cb &&
+-            (btc_av_in_displace_cooldown(p_cb) ||
+-             btc_sm_get_state(p_active->sm_handle) != BTC_AV_STATE_STARTED)) {
+-        BTC_TRACE_WARNING("h:0x%x start suppressed, re-suspending; active stays h:0x%x",
++    if (p_active != NULL && p_active != p_cb && p_active->sm_handle != NULL &&
++            btc_sm_get_state(p_active->sm_handle) == BTC_AV_STATE_STARTED) {
++        BTC_TRACE_WARNING("h:0x%x started, waiting; h:0x%x is still streaming",
+                           p_cb->bta_handle, p_active->bta_handle);
+-        btc_av_mark_displaced(p_cb);
+-        p_cb->flags |= BTC_AV_FLAG_LOCAL_SUSPEND_PENDING;
+-        p_cb->flags &= ~BTC_AV_FLAG_REMOTE_SUSPEND;
+-        BTA_AvStopByHndl(p_cb->bta_handle, TRUE);
+-        return FALSE;
+-    }
+-
+-    if (p_active == NULL || p_active == p_cb) {
+-        p_cb->displace_ms = 0;
+-        btc_av_set_active(p_cb, FALSE);
+-    } else {
+-        btc_av_take_over_active(p_cb, FALSE);
++        return;
+     }
+-    return TRUE;
++    btc_av_switch_active(p_cb, FALSE);
+ }
+-
+ /*******************************************************************************
+ **
+ ** Function         btc_av_arbitrate_on_stop
+@@ -932,7 +828,6 @@ static BOOLEAN btc_av_state_idle_handler(btc_sm_event_t event, void *p_data, voi
+         p_cb->edr = 0;
+ #if BTC_AV_SINK_INCLUDED
+         p_cb->codec_info_valid = FALSE;
+-        p_cb->displace_ms = 0;
+ #endif
+         /* The media path is shared: only tear it down when this connection
+          * owned it. Skip that during deinit; clean_up releases the path. */
+@@ -1498,11 +1393,8 @@ static BOOLEAN btc_av_state_opened_handler(btc_sm_event_t event, void *p_data, v
+         }
+ #if BTC_AV_SINK_INCLUDED
+         if (p_cb->peer_sep == AVDT_TSEP_SRC) {
+-            /* last-started wins: render this stream and suspend any previous one */
+-            if (!btc_av_arbitrate_on_start(p_cb)) {
+-                /* stay OPENED; the Stop/Suspend completion is handled below */
+-                break;
+-            }
++            /* first-started wins: a later stream waits until this one stops */
++            btc_av_arbitrate_on_start(p_cb);
+         }
+ #endif /* BTC_AV_SINK_INCLUDED */
+ #if BTC_AV_SRC_INCLUDED
+@@ -1523,8 +1415,7 @@ static BOOLEAN btc_av_state_opened_handler(btc_sm_event_t event, void *p_data, v
+ 
+     case BTA_AV_SUSPEND_EVT:
+     case BTA_AV_STOP_EVT:
+-        /* A suppressed Start is stopped while we stay OPENED. Clear the
+-         * local-suspend flag; do not report AUDIO_STATE_STARTED/SUSPEND. */
++        /* Not streaming, so there is no audio state change to report. */
+         p_cb->flags &= ~BTC_AV_FLAG_LOCAL_SUSPEND_PENDING;
+         break;
+ 
+@@ -2953,9 +2844,9 @@ static void btc_a2d_sink_get_active_device(void)
+ **
+ ** Description      Choose which connected peer gets rendered. The peer only
+ **                  needs to be connected (OPENED or STARTED). A started peer
+-**                  on the other connection is paused/suspended. An idle
+-**                  (OPENED) target is sent AVRCP Play so it can start. If a
+-**                  stack Play/Pause pair for either peer is still outstanding,
++**                  on the other connection keeps streaming and is discarded.
++**                  An idle (OPENED) target is sent AVRCP Play so it can start.
++**                  If a stack Play/Pause pair for that target is outstanding,
+ **                  the request is rejected and the selection stays as it is.
+ **
+ ** Returns          TRUE when the peer became the active one
+@@ -2965,7 +2856,6 @@ BOOLEAN btc_av_set_active_peer(esp_a2d_conn_hdl_t conn_hdl)
+ {
+ #if BTC_AV_SINK_INCLUDED
+     btc_av_cb_t *p_cb = NULL;
+-    btc_av_cb_t *p_prev = NULL;
+     btc_sm_state_t state;
+     esp_bt_status_t status;
+ 
+@@ -3003,22 +2893,12 @@ BOOLEAN btc_av_set_active_peer(esp_a2d_conn_hdl_t conn_hdl)
+         goto _error;
+     }
+     if (btc_av_common.active_idx != (int)p_cb->idx) {
+-        p_prev = btc_av_active_cb();
+-
+-        if (p_prev != NULL && p_prev->sm_handle != NULL &&
+-                btc_sm_get_state(p_prev->sm_handle) == BTC_AV_STATE_STARTED &&
+-                btc_rc_stack_pt_busy_peer(p_prev->peer_bda.address)) {
+-            BTC_TRACE_WARNING("stack Play/Pause still outstanding, reject set-active");
+-            status = ESP_BT_STATUS_BUSY;
+-            goto _error;
+-        }
+-        btc_av_take_over_active(p_cb, TRUE);
++        btc_av_switch_active(p_cb, TRUE);
+     } else {
+         /* already the rendered peer; still ack the set-active request */
+         btc_av_report_active_device(p_cb, TRUE);
+     }
+-    /* Idle source: AVRCP Play asks the phone to start. Other Starts stay
+-     * suppressed until this peer enters STARTED. */
++    /* Idle source: AVRCP Play asks the phone to start. */
+     if (state != BTC_AV_STATE_STARTED) {
+         btc_rc_play_peer(p_cb->peer_bda.address);
+     }

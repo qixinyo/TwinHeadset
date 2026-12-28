@@ -6,11 +6,9 @@
 #include <cstring>
 
 #include <esp_a2dp_api.h>
-#include <esp_avrc_api.h>
 #include <esp_bt_defs.h>
 #include <esp_err.h>
 #include <esp_log.h>
-#include <esp_timer.h>
 
 #include "audio_playback.h"
 #include "bt_avrcp.h"
@@ -20,9 +18,20 @@ namespace twin_a2dp_sink {
 
 constexpr char kTag[] = "BtA2dpSink";
 constexpr int kMaxA2dpPeers = 2;
-constexpr int kMaxSwitchRetries = 3;
-constexpr int64_t kSwitchRetryUs = 1000000;
-constexpr int64_t kStartRetryUs = 1500000;
+// Media packets between two progress logs, about 32 s at 48 kHz.
+constexpr uint32_t kPcmLogPackets = 2400;
+// Some sources, mostly computers, keep streaming silence after a pause. Once
+// the output has been silent this long, a waiting source may take its place.
+constexpr uint32_t kSilentHandoverMs = 2000;
+// A source that has just asked to stream does not wait that long. For the
+// first kFreshRequestMs of its request, the shorter limits below apply: one
+// for an output that was heard before, one for an output never heard since it
+// was selected.
+constexpr uint32_t kFreshRequestMs = 1000;
+constexpr uint32_t kFreshHandoverMs = 500;
+constexpr uint32_t kFreshUnheardHandoverMs = 100;
+// Largest 16-bit sample that still counts as silence, about -72 dBFS.
+constexpr int kSilentPeak = 8;
 
 namespace {
 
@@ -30,8 +39,6 @@ struct A2dpPeer {
   bool used = false;
   bool streaming = false;
   bool format_valid = false;
-  bool playback_valid = false;
-  uint8_t playback = 0xff;
   uint32_t sample_rate = 44100;
   int channel_count = 2;
   esp_a2d_conn_hdl_t conn_hdl = ESP_A2D_INVALID_CONN_HDL;
@@ -45,15 +52,17 @@ uint32_t sample_rate = 44100;
 int channel_count = 2;
 uint32_t pcm_packets = 0;
 uint32_t pcm_bytes = 0;
-// Confirmed rendered source. Updated only after the stack acknowledges it,
-// or immediately when a single connection cannot emit an active-device event.
+// Consecutive silent frames from the rendered source.
+uint32_t silent_frames = 0;
+// True once the rendered source produced sound since it was selected.
+bool output_heard = false;
+// Frames left in which a waiting source still counts as a fresh request.
+uint32_t fresh_request_frames = 0;
+// Rendered source. The source that is already streaming keeps the output; a
+// later one waits, connected and streaming, until the first one stops.
 esp_a2d_conn_hdl_t active_hdl = ESP_A2D_INVALID_CONN_HDL;
-esp_a2d_conn_hdl_t pending_hdl = ESP_A2D_INVALID_CONN_HDL;
 esp_a2d_conn_hdl_t format_hdl = ESP_A2D_INVALID_CONN_HDL;
-int switch_retries = 0;
-int64_t start_retry_us = 0;
 A2dpPeer peers[kMaxA2dpPeers];
-esp_timer_handle_t retry_timer = nullptr;
 
 // Formats `bda` as a colon-separated address into `out`.
 void BdaToStr(const uint8_t* bda, char* out, size_t out_size) {
@@ -166,31 +175,6 @@ int SbcChannelCount(const esp_a2d_cie_sbc_t& sbc) {
 
 void RefreshConnectedFlag() { connected = ConnectedPeerCount() > 0; }
 
-void StopRetryTimer() {
-  if (retry_timer != nullptr) {
-    esp_timer_stop(retry_timer);
-  }
-}
-
-void ArmRetryTimer() {
-  if (retry_timer == nullptr) {
-    return;
-  }
-  StopRetryTimer();
-  esp_timer_start_once(retry_timer, kSwitchRetryUs);
-}
-
-bool PeerWantsPlayback(const A2dpPeer& peer) {
-  return peer.streaming ||
-         (peer.playback_valid && peer.playback == ESP_AVRC_PLAYBACK_PLAYING);
-}
-
-void ClearPendingSwitch() {
-  pending_hdl = ESP_A2D_INVALID_CONN_HDL;
-  switch_retries = 0;
-  StopRetryTimer();
-}
-
 // Applies the cached codec of the confirmed output source.
 void ApplyPeerFormat(const A2dpPeer& peer) {
   char bda_str[18] = {0};
@@ -219,8 +203,13 @@ void ConfirmOutput(A2dpPeer* peer) {
   }
   const bool switched = active_hdl != peer->conn_hdl;
   active_hdl = peer->conn_hdl;
-  ClearPendingSwitch();
   streaming = peer->streaming;
+  if (switched) {
+    silent_frames = 0;
+    output_heard = false;
+    fresh_request_frames = 0;
+  }
+  BtAvrcpSetOutputPeer(peer->conn_hdl);
   if (switched || format_hdl != peer->conn_hdl) {
     ApplyPeerFormat(*peer);
   }
@@ -230,9 +219,14 @@ void ClearOutput() {
   active_hdl = ESP_A2D_INVALID_CONN_HDL;
   format_hdl = ESP_A2D_INVALID_CONN_HDL;
   streaming = false;
-  ClearPendingSwitch();
+  silent_frames = 0;
+  output_heard = false;
+  fresh_request_frames = 0;
+  BtAvrcpSetOutputPeer(ESP_A2D_INVALID_CONN_HDL);
   AudioPlaybackFlush();
 }
+
+uint32_t MsToFrames(uint32_t ms) { return sample_rate / 100 * ms / 10; }
 
 A2dpPeer* FindStreamingPeerExcept(esp_a2d_conn_hdl_t conn_hdl) {
   for (int i = 0; i < kMaxA2dpPeers; ++i) {
@@ -243,171 +237,18 @@ A2dpPeer* FindStreamingPeerExcept(esp_a2d_conn_hdl_t conn_hdl) {
   return nullptr;
 }
 
-A2dpPeer* FindConnectedPeerExcept(esp_a2d_conn_hdl_t conn_hdl) {
-  for (int i = 0; i < kMaxA2dpPeers; ++i) {
-    if (peers[i].used && peers[i].conn_hdl != ESP_A2D_INVALID_CONN_HDL &&
-        peers[i].conn_hdl != conn_hdl) {
-      return &peers[i];
-    }
-  }
-  return nullptr;
-}
-
-void IssueSetActive(A2dpPeer* peer) {
-  if (peer == nullptr || peer->conn_hdl == ESP_A2D_INVALID_CONN_HDL) {
-    return;
-  }
-  esp_err_t err = esp_a2d_sink_set_active_device(peer->conn_hdl);
-  if (err != ESP_OK) {
-    ESP_LOGW(kTag, "set active request failed: %s handle=%u",
-             esp_err_to_name(err), static_cast<unsigned>(peer->conn_hdl));
-    ArmRetryTimer();
-    return;
-  }
-  ESP_LOGI(kTag, "set active requested handle=%u",
-           static_cast<unsigned>(peer->conn_hdl));
-}
-
-// Selects `peer` as the next rendered source. Format stays unchanged until
-// the stack confirms the selection.
-void RequestSwitch(A2dpPeer* peer) {
-  if (peer == nullptr || peer->conn_hdl == ESP_A2D_INVALID_CONN_HDL) {
-    return;
-  }
-  if (pending_hdl == peer->conn_hdl) {
-    return;
-  }
-  if (active_hdl == peer->conn_hdl && pending_hdl == ESP_A2D_INVALID_CONN_HDL) {
-    return;
-  }
-  pending_hdl = peer->conn_hdl;
-  switch_retries = 0;
-  start_retry_us = esp_timer_get_time();
-  ESP_LOGI(kTag, "switch request handle=%u active=%u",
-           static_cast<unsigned>(peer->conn_hdl),
-           static_cast<unsigned>(active_hdl));
-  IssueSetActive(peer);
-}
-
-void RetryPendingSwitch() {
-  A2dpPeer* peer = FindPeerByHandle(pending_hdl);
-  if (peer == nullptr || !PeerWantsPlayback(*peer)) {
-    ClearPendingSwitch();
-    return;
-  }
-  if (switch_retries >= kMaxSwitchRetries) {
-    ESP_LOGW(kTag, "switch retries exhausted handle=%u",
-             static_cast<unsigned>(pending_hdl));
-    ClearPendingSwitch();
-    return;
-  }
-  ++switch_retries;
-  ESP_LOGW(kTag, "retry set active handle=%u attempt=%d",
-           static_cast<unsigned>(peer->conn_hdl), switch_retries);
-  IssueSetActive(peer);
-}
-
-// Asks one handle to start when AVRCP reports PLAYING but the stream has
-// not started. The stack already sends Play for an idle set-active target,
-// so this only fills a still-missing start.
-void RequestStreamStart(A2dpPeer* peer) {
-  if (peer == nullptr || peer->streaming) {
-    return;
-  }
-  if (peer->conn_hdl != active_hdl && peer->conn_hdl != pending_hdl) {
-    return;
-  }
-  const int64_t now_us = esp_timer_get_time();
-  if (start_retry_us != 0 && (now_us - start_retry_us) < kStartRetryUs) {
-    return;
-  }
-  start_retry_us = now_us;
-  ESP_LOGI(kTag, "request stream start handle=%u",
-           static_cast<unsigned>(peer->conn_hdl));
-  BtAvrcpPlayByHandle(peer->conn_hdl);
-  esp_err_t err =
-      esp_a2d_media_ctrl_by_handle(peer->conn_hdl, ESP_A2D_MEDIA_CTRL_START);
-  if (err != ESP_OK) {
-    ESP_LOGW(kTag, "media start handle=%u failed: %s",
-             static_cast<unsigned>(peer->conn_hdl), esp_err_to_name(err));
-  }
-}
-
-void CancelPeerStart(A2dpPeer* peer) {
-  if (peer == nullptr) {
-    return;
-  }
-  if (pending_hdl == peer->conn_hdl) {
-    ClearPendingSwitch();
-  }
-  if (peer->conn_hdl == active_hdl) {
-    start_retry_us = 0;
-  }
-}
-
-// AVRCP play-status fallback. Only a rising PLAYING edge is a new start.
-void OnPeerPlayback(uint16_t conn_hdl, uint8_t playback) {
-  A2dpPeer* peer = FindPeerByHandle(conn_hdl);
-  if (peer == nullptr) {
-    return;
-  }
-  const bool rising =
-      playback == ESP_AVRC_PLAYBACK_PLAYING &&
-      (!peer->playback_valid || peer->playback != ESP_AVRC_PLAYBACK_PLAYING);
-  peer->playback_valid = true;
-  peer->playback = playback;
-  ESP_LOGI(kTag, "peer playback handle=%u status=%u active=%u streaming=%d",
-           static_cast<unsigned>(conn_hdl), playback,
-           static_cast<unsigned>(active_hdl), streaming ? 1 : 0);
-  if (playback != ESP_AVRC_PLAYBACK_PLAYING) {
-    // Manual pause or stop must not wake the other connected source.
-    CancelPeerStart(peer);
-    if (peer->conn_hdl == active_hdl) {
-      streaming = false;
-      if (!peer->streaming) {
-        AudioPlaybackFlush();
-      }
-    }
-    return;
-  }
-  if (peer->streaming && peer->conn_hdl == active_hdl) {
-    return;
-  }
-  if (!rising) {
-    RequestStreamStart(peer);
-    return;
-  }
-  if (peer->conn_hdl != active_hdl) {
-    RequestSwitch(peer);
-    return;
-  }
-  RequestStreamStart(peer);
-}
-
-void OnRetryTimer(void* /*arg*/) {
-  if (pending_hdl != ESP_A2D_INVALID_CONN_HDL) {
-    RetryPendingSwitch();
-  }
-}
-
-// Hands the playback path to the other connected source after a disconnect.
+// Follows the stack after the rendered source disconnects. The stack only
+// moves on to a source that is still streaming. An idle source is left alone
+// and becomes the output once it starts by itself.
 void HandOverFrom(esp_a2d_conn_hdl_t stopped_hdl) {
   A2dpPeer* other = FindStreamingPeerExcept(stopped_hdl);
-  if (other == nullptr) {
-    other = FindConnectedPeerExcept(stopped_hdl);
-  }
   if (other == nullptr) {
     ClearOutput();
     return;
   }
-  ESP_LOGI(kTag, "hand over to handle=%u streaming=%d",
-           static_cast<unsigned>(other->conn_hdl), other->streaming ? 1 : 0);
-  active_hdl = ESP_A2D_INVALID_CONN_HDL;
-  streaming = other->streaming;
-  RequestSwitch(other);
-  if (ConnectedPeerCount() < 2) {
-    ConfirmOutput(other);
-  }
+  ESP_LOGI(kTag, "hand over to handle=%u",
+           static_cast<unsigned>(other->conn_hdl));
+  ConfirmOutput(other);
 }
 
 void HandleAudioStarted(A2dpPeer* peer) {
@@ -415,13 +256,21 @@ void HandleAudioStarted(A2dpPeer* peer) {
     return;
   }
   peer->streaming = true;
-  start_retry_us = 0;
-  ESP_LOGI(kTag, "stream start handle=%u active=%u pending=%u",
+  const A2dpPeer* active = FindPeerByHandle(active_hdl);
+  if (active != nullptr && active != peer && active->streaming) {
+    ESP_LOGI(kTag, "stream start handle=%u waiting, handle=%u is playing",
+             static_cast<unsigned>(peer->conn_hdl),
+             static_cast<unsigned>(active_hdl));
+    fresh_request_frames = MsToFrames(kFreshRequestMs);
+    return;
+  }
+  ESP_LOGI(kTag, "stream start handle=%u active=%u",
            static_cast<unsigned>(peer->conn_hdl),
-           static_cast<unsigned>(active_hdl),
-           static_cast<unsigned>(pending_hdl));
-  // An accepted START means the stack already rendered this source.
+           static_cast<unsigned>(active_hdl));
   ConfirmOutput(peer);
+  silent_frames = 0;
+  pcm_packets = 0;
+  pcm_bytes = 0;
 }
 
 void HandleAudioStopped(A2dpPeer* peer) {
@@ -429,13 +278,8 @@ void HandleAudioStopped(A2dpPeer* peer) {
     return;
   }
   peer->streaming = false;
-  CancelPeerStart(peer);
-  // A late stop from the displaced source must not clear the new source.
-  if (peer->conn_hdl != active_hdl && peer->conn_hdl != pending_hdl) {
-    return;
-  }
-  if (peer->conn_hdl == pending_hdl && peer->conn_hdl != active_hdl) {
-    ClearPendingSwitch();
+  // A waiting source that stops must not disturb the one being played.
+  if (peer->conn_hdl != active_hdl) {
     return;
   }
   streaming = false;
@@ -475,11 +319,10 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
         }
         const esp_a2d_conn_hdl_t left_hdl =
             peer != nullptr ? peer->conn_hdl : param->conn_stat.conn_hdl;
-        const bool rendered_left =
-            left_hdl == active_hdl || left_hdl == pending_hdl;
-        if (left_hdl == pending_hdl) {
-          ClearPendingSwitch();
-        }
+        const bool rendered_left = left_hdl == active_hdl;
+        // A2DP may drop before AVRCP, and the later AVRCP callback can
+        // report handle 0. Forget this handle while it is still known.
+        BtAvrcpClearPeer(left_hdl);
         ClearPeer(peer);
         RefreshConnectedFlag();
         if (!connected) {
@@ -497,17 +340,15 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
       A2dpPeer* peer = EnsurePeer(bda, param->audio_stat.conn_hdl);
       const bool started =
           param->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED;
+      if (started) {
+        HandleAudioStarted(peer);
+      } else {
+        HandleAudioStopped(peer);
+      }
       ESP_LOGI(kTag, "audio state=%d handle=%u [%s] active=%u streaming=%d",
                param->audio_stat.state,
                static_cast<unsigned>(param->audio_stat.conn_hdl), bda_str,
                static_cast<unsigned>(active_hdl), streaming ? 1 : 0);
-      if (started) {
-        HandleAudioStarted(peer);
-        pcm_packets = 0;
-        pcm_bytes = 0;
-      } else {
-        HandleAudioStopped(peer);
-      }
       break;
     }
     case ESP_A2D_AUDIO_CFG_EVT: {
@@ -535,8 +376,7 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
       // A later source only caches its format until it becomes active.
       if (peer != nullptr &&
           (active_hdl == ESP_A2D_INVALID_CONN_HDL ||
-           peer->conn_hdl == active_hdl) &&
-          pending_hdl == ESP_A2D_INVALID_CONN_HDL) {
+           peer->conn_hdl == active_hdl)) {
         if (active_hdl == ESP_A2D_INVALID_CONN_HDL) {
           active_hdl = peer->conn_hdl;
         }
@@ -552,33 +392,17 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
         ESP_LOGW(kTag, "set active failed status=%d handle=%u [%s]",
                  active.status, static_cast<unsigned>(active.conn_hdl),
                  bda_str);
-        if (pending_hdl == active.conn_hdl ||
-            pending_hdl == ESP_A2D_INVALID_CONN_HDL) {
-          if (pending_hdl == ESP_A2D_INVALID_CONN_HDL) {
-            pending_hdl = active.conn_hdl;
-          }
-          ArmRetryTimer();
-        }
         break;
       }
       if (!active.active) {
         ESP_LOGI(kTag, "no A2DP source is being rendered");
-        // Manual pause, suspend, or a cleared selection must not select
-        // the idle peer or send it Play.
-        if (pending_hdl == ESP_A2D_INVALID_CONN_HDL) {
-          streaming = false;
-          AudioPlaybackFlush();
-        }
+        streaming = false;
+        AudioPlaybackFlush();
         break;
       }
       A2dpPeer* peer = EnsurePeer(active.remote_bda, active.conn_hdl);
       ESP_LOGI(kTag, "rendered source handle=%u [%s]",
                static_cast<unsigned>(active.conn_hdl), bda_str);
-      if (peer != nullptr && pending_hdl != ESP_A2D_INVALID_CONN_HDL &&
-          pending_hdl != peer->conn_hdl && !peer->streaming) {
-        // A newer switch is already in flight. Ignore a stale idle selection.
-        break;
-      }
       ConfirmOutput(peer);
       break;
     }
@@ -606,6 +430,55 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
   }
 }
 
+bool IsSilent(const int16_t* samples, uint32_t count) {
+  for (uint32_t i = 0; i < count; ++i) {
+    if (samples[i] > kSilentPeak || samples[i] < -kSilentPeak) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Lets a waiting source take over from one that only streams silence. Runs in
+// the same task as A2dpCb, so the peer table needs no lock.
+void CheckSilentHandover(const uint8_t* data, uint32_t len) {
+  const uint32_t samples = len / sizeof(int16_t);
+  const uint32_t frames = samples / static_cast<uint32_t>(channel_count);
+  const bool fresh_request = fresh_request_frames > 0;
+  fresh_request_frames -=
+      frames < fresh_request_frames ? frames : fresh_request_frames;
+
+  if (!IsSilent(reinterpret_cast<const int16_t*>(data), samples)) {
+    silent_frames = 0;
+    output_heard = true;
+    return;
+  }
+  uint32_t limit = MsToFrames(kSilentHandoverMs);
+  if (silent_frames < limit) {
+    silent_frames += frames;
+  }
+  if (fresh_request) {
+    limit = MsToFrames(output_heard ? kFreshHandoverMs
+                                    : kFreshUnheardHandoverMs);
+  }
+  if (silent_frames < limit) {
+    return;
+  }
+  const A2dpPeer* waiting = FindStreamingPeerExcept(active_hdl);
+  if (waiting == nullptr) {
+    return;
+  }
+  silent_frames = 0;
+  fresh_request_frames = 0;
+  ESP_LOGI(kTag, "handle=%u is silent, hand over to handle=%u",
+           static_cast<unsigned>(active_hdl),
+           static_cast<unsigned>(waiting->conn_hdl));
+  const esp_err_t err = esp_a2d_sink_set_active_device(waiting->conn_hdl);
+  if (err != ESP_OK) {
+    ESP_LOGW(kTag, "hand over failed: %s", esp_err_to_name(err));
+  }
+}
+
 // Copies decoded PCM into the playback path. The callback buffer is reused
 // by the Bluetooth stack after this function returns. The stack only delivers
 // PCM from the currently rendered source.
@@ -620,10 +493,11 @@ void A2dpDataCb(const uint8_t* data, uint32_t len) {
   if (err != ESP_OK && err != ESP_ERR_NO_MEM) {
     ESP_LOGW(kTag, "playback push failed: %s", esp_err_to_name(err));
   }
-  if ((pcm_packets % 100) == 0) {
+  if ((pcm_packets % kPcmLogPackets) == 0) {
     ESP_LOGI(kTag, "PCM packets=%" PRIu32 " bytes=%" PRIu32 " rate=%" PRIu32,
              pcm_packets, pcm_bytes, sample_rate);
   }
+  CheckSilentHandover(data, len);
 }
 
 }  // namespace
@@ -653,20 +527,6 @@ esp_err_t BtA2dpSinkInit(void) {
     return err;
   }
 
-  const esp_timer_create_args_t timer_args = {
-      .callback = OnRetryTimer,
-      .arg = nullptr,
-      .dispatch_method = ESP_TIMER_TASK,
-      .name = "a2dp_retry",
-      .skip_unhandled_events = true,
-  };
-  err = esp_timer_create(&timer_args, &retry_timer);
-  if (err != ESP_OK) {
-    ESP_LOGE(kTag, "retry timer create failed: %s", esp_err_to_name(err));
-    return err;
-  }
-
-  BtAvrcpSetPlaybackCallback(OnPeerPlayback);
   inited = true;
   ESP_LOGI(kTag, "A2DP Sink ready");
   return ESP_OK;
@@ -676,26 +536,16 @@ esp_err_t BtA2dpSinkDeinit(void) {
   if (!inited) {
     return ESP_OK;
   }
-  StopRetryTimer();
-  if (retry_timer != nullptr) {
-    esp_timer_delete(retry_timer);
-    retry_timer = nullptr;
-  }
   for (int i = 0; i < kMaxA2dpPeers; ++i) {
     if (peers[i].used && peers[i].conn_hdl != ESP_A2D_INVALID_CONN_HDL) {
       esp_a2d_sink_disconnect_by_handle(peers[i].conn_hdl);
     }
     ClearPeer(&peers[i]);
   }
-  BtAvrcpSetPlaybackCallback(nullptr);
   esp_a2d_sink_deinit();
   inited = false;
   connected = false;
-  streaming = false;
-  active_hdl = ESP_A2D_INVALID_CONN_HDL;
-  pending_hdl = ESP_A2D_INVALID_CONN_HDL;
-  format_hdl = ESP_A2D_INVALID_CONN_HDL;
-  AudioPlaybackFlush();
+  ClearOutput();
   return ESP_OK;
 }
 

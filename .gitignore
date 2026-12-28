@@ -18,6 +18,7 @@
 .esp_build.log
 .esp_flash.log
 .esp_monitor_full.log
+/log.TwinA2DPSink*
 
 # Build artifacts and directories
 **/build/
