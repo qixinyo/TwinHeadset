@@ -81,5 +81,9 @@ idf_component_register(
 )
 
 # bt_gap.cc observes raw HCI events by wrapping the VHCI callback registration.
+# The other three keep this device slave on every link; see "Stay slave" there.
 target_link_options(${COMPONENT_LIB} INTERFACE
-    "-Wl,--wrap=esp_vhci_host_register_callback")
+    "-Wl,--wrap=esp_vhci_host_register_callback"
+    "-Wl,--wrap=btsnd_hcic_accept_conn"
+    "-Wl,--wrap=BTM_SwitchRole"
+    "-Wl,--wrap=bta_av_link_role_ok")

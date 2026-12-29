@@ -36,6 +36,10 @@ constexpr int64_t kRepeatSpeechUs = 10LL * 1000000LL;
 // How long a bonded peer may take to use its stored link key before it counts
 // as pairing again. Normal reconnects reach A2DP about 0.5 s after the ACL link.
 constexpr TickType_t kBondedWaitTicks = pdMS_TO_TICKS(1500);
+// Values Bluedroid uses for link roles and for a refused role switch.
+constexpr uint8_t kRoleMaster = 0x00;     // HCI_ROLE_MASTER
+constexpr uint8_t kRoleSlave = 0x01;      // HCI_ROLE_SLAVE
+constexpr uint8_t kSwitchRefused = 0x04;  // BTM_MODE_UNSUPPORTED
 
 namespace {
 
@@ -112,6 +116,16 @@ void BdaToStr(const uint8_t* bda, char* out, size_t out_size) {
   }
   snprintf(out, out_size, "%02x:%02x:%02x:%02x:%02x:%02x", bda[0], bda[1],
            bda[2], bda[3], bda[4], bda[5]);
+}
+
+void LogRoleChange(const uint8_t* bda, uint8_t status, bool master) {
+  char bda_str[18] = {0};
+  BdaToStr(bda, bda_str, sizeof(bda_str));
+  if (status != 0) {
+    ESP_LOGW(kTag, "role switch with %s failed, status=0x%x", bda_str, status);
+    return;
+  }
+  ESP_LOGI(kTag, "role with %s: %s", bda_str, master ? "master" : "slave");
 }
 
 uint32_t MakeRandomPasskey() { return esp_random() % 1000000u; }
@@ -196,12 +210,15 @@ enum class LinkEventType : uint8_t {
   kKeyRequest,     // Link Key Request, carries bda
   kEncrypted,      // Encryption Change, carries handle
   kDisconnected,   // Disconnection Complete, carries handle
+  kRoleChanged,    // Role Change, carries bda, status and master
 };
 
 struct LinkEvent {
   LinkEventType type;
   esp_bd_addr_t bda;
   uint16_t handle;
+  uint8_t status;
+  bool master;
 };
 
 constexpr uint16_t kNoHandle = 0xFFFF;
@@ -249,6 +266,11 @@ void PairingWatchTask(void* /*arg*/) {
       } else {
         PreparePasskey("connection request", true);
       }
+      continue;
+    }
+
+    if (event.type == LinkEventType::kRoleChanged) {
+      LogRoleChange(event.bda, event.status, event.master);
       continue;
     }
 
@@ -332,6 +354,15 @@ bool ParseLinkEvent(const uint8_t* data, uint16_t len, LinkEvent* event) {
       }
       event->type = LinkEventType::kEncrypted;
       event->handle = ReadHciHandle(param + 1);
+      return true;
+    case 0x12:  // Role Change: status, bda, new role (0 is master)
+      if (param_len < 8) {
+        return false;
+      }
+      event->type = LinkEventType::kRoleChanged;
+      event->status = param[0];
+      CopyHciBda(param + 1, event->bda);
+      event->master = param[7] == 0;
       return true;
     case 0x17:  // Link Key Request: bda
       if (param_len < 6) {
@@ -493,6 +524,46 @@ extern "C" esp_err_t __wrap_esp_vhci_host_register_callback(
   host_vhci_cb = callback;
   ESP_LOGI(kTag, "pairing watch active");
   return __real_esp_vhci_host_register_callback(&kWatchVhciCb);
+}
+
+// ---- Stay slave ----
+// With a second link up, Bluedroid makes this device master, and it does not
+// switch back when one peer leaves. The PC stream loses packets while this
+// device is its master. The three functions below are linked in place of the
+// Bluedroid ones by --wrap, so every incoming link stays slave. They run on
+// the Bluedroid host task. Types match the Bluedroid prototypes: BD_ADDR is
+// uint8_t[6], BOOLEAN is bool, tBTM_STATUS is uint8_t.
+extern "C" void l2c_link_role_changed(uint8_t* bda, uint8_t new_role,
+                                      uint8_t hci_status);
+
+extern "C" bool __real_btsnd_hcic_accept_conn(uint8_t* bda, uint8_t role);
+extern "C" bool __wrap_btsnd_hcic_accept_conn(uint8_t* bda, uint8_t role) {
+  if (role != kRoleSlave) {
+    // L2CAP has already stored the master role for this link, and accepting as
+    // slave raises no Role Change event to correct it.
+    l2c_link_role_changed(bda, kRoleSlave, 0);
+    ESP_LOGI(kTag, "accept as slave instead of master");
+  }
+  return __real_btsnd_hcic_accept_conn(bda, kRoleSlave);
+}
+
+extern "C" uint8_t __real_BTM_SwitchRole(uint8_t* bda, uint8_t new_role,
+                                         void (*callback)(void*));
+extern "C" uint8_t __wrap_BTM_SwitchRole(uint8_t* bda, uint8_t new_role,
+                                         void (*callback)(void*)) {
+  if (new_role != kRoleMaster) {
+    return __real_BTM_SwitchRole(bda, new_role, callback);
+  }
+  char bda_str[18] = {0};
+  BdaToStr(bda, bda_str, sizeof(bda_str));
+  ESP_LOGI(kTag, "skip switch to master with %s", bda_str);
+  return kSwitchRefused;
+}
+
+// The original wants master once two audio links are open. If not, it marks
+// the stream as waiting for a role switch, which would now never complete.
+extern "C" bool __wrap_bta_av_link_role_ok(void* /*scb*/, uint8_t /*bits*/) {
+  return true;
 }
 
 esp_err_t BtGapInit(void) {
