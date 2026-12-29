@@ -21,7 +21,6 @@
 #include <freertos/task.h>
 
 #include "audio_playback.h"
-#include "audio_prompt.h"
 #include "bt_avrcp.h"
 #include "bt_gap.h"
 #include "bt_hf_client.h"
@@ -726,7 +725,7 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
         if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
           peer->linked = true;
           RefreshConnectedFlag();
-          AudioPromptPlayConnected();
+          BtGapAnnounceConnected(bda);
           if (active_hdl == ESP_A2D_INVALID_CONN_HDL) {
             ConfirmOutput(peer);
           } else if (peer->format_valid && peer->conn_hdl == active_hdl) {
@@ -742,7 +741,6 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
         const esp_a2d_conn_hdl_t left_hdl =
             peer != nullptr ? peer->conn_hdl : param->conn_stat.conn_hdl;
         const bool rendered_left = left_hdl == active_hdl;
-        const bool was_linked = peer != nullptr && peer->linked;
         const bool preferred_left =
             g_resume_waiting &&
             ((peer != nullptr && BdaEqual(g_resume_preferred_bda, peer->bda)) ||
@@ -751,10 +749,9 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
         // report handle 0. Forget this handle while it is still known.
         BtAvrcpClearPeer(left_hdl);
         ClearPeer(peer);
+        // No prompt here: phones drop and reopen A2DP on the same ACL link to
+        // change the codec. GAP announces the real disconnection.
         RefreshConnectedFlag();
-        if (was_linked) {
-          AudioPromptPlayDisconnected();
-        }
         if (!connected) {
           ClearOutput();
         } else if (rendered_left) {

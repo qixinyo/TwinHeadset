@@ -50,6 +50,9 @@ bool stack_ready = false;
 bool discovering = false;
 esp_bd_addr_t acl_peers[kMaxAclLinks] = {};
 bool acl_used[kMaxAclLinks] = {};
+// True once the connected prompt was played for the link. Like the rest of
+// the link table, used only on the BTC task while the stack runs.
+bool acl_announced[kMaxAclLinks] = {};
 
 // Pairing code state, shared by GapCb() on the BTC task and the pairing watch
 // task. Guarded by passkey_mux.
@@ -87,28 +90,34 @@ void AddAcl(const uint8_t* bda) {
     if (!acl_used[i]) {
       memcpy(acl_peers[i], bda, sizeof(esp_bd_addr_t));
       acl_used[i] = true;
+      acl_announced[i] = false;
       return;
     }
   }
 }
 
-void RemoveAcl(const uint8_t* bda) {
+// Forgets the link to `bda`. Returns true if it was announced as connected.
+bool RemoveAcl(const uint8_t* bda) {
   if (bda == nullptr) {
-    return;
+    return false;
   }
   for (int i = 0; i < kMaxAclLinks; ++i) {
     if (acl_used[i] && BdaEqual(acl_peers[i], bda)) {
+      const bool announced = acl_announced[i];
       memset(acl_peers[i], 0, sizeof(esp_bd_addr_t));
       acl_used[i] = false;
-      return;
+      acl_announced[i] = false;
+      return announced;
     }
   }
+  return false;
 }
 
 void ClearAcl() {
   for (int i = 0; i < kMaxAclLinks; ++i) {
     memset(acl_peers[i], 0, sizeof(esp_bd_addr_t));
     acl_used[i] = false;
+    acl_announced[i] = false;
   }
 }
 
@@ -501,7 +510,9 @@ void GapCb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param) {
       BdaToStr(param->acl_disconn_cmpl_stat.bda, bda_str, sizeof(bda_str));
       ESP_LOGI(kTag, "ACL disconnected %s reason=0x%x", bda_str,
                param->acl_disconn_cmpl_stat.reason);
-      RemoveAcl(param->acl_disconn_cmpl_stat.bda);
+      if (RemoveAcl(param->acl_disconn_cmpl_stat.bda)) {
+        AudioPromptPlayDisconnected();
+      }
       BtGapRefreshScanMode();
       break;
     case ESP_BT_GAP_MODE_CHG_EVT:
@@ -734,6 +745,20 @@ void BtGapGetPeerBda(esp_bd_addr_t out_bda) {
       return;
     }
   }
+}
+
+void BtGapAnnounceConnected(const uint8_t* bda) {
+  for (int i = 0; i < kMaxAclLinks; ++i) {
+    if (!acl_used[i] || !BdaEqual(acl_peers[i], bda)) {
+      continue;
+    }
+    if (!acl_announced[i]) {
+      acl_announced[i] = true;
+      AudioPromptPlayConnected();
+    }
+    return;
+  }
+  ESP_LOGW(kTag, "connected prompt skipped, no ACL link for this peer");
 }
 
 void BtGapRefreshScanMode(void) {

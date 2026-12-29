@@ -42,6 +42,11 @@ int BtGapAclCount(void);
 // Copies the first connected peer address into `out_bda`. `out_bda` may be
 // null.
 void BtGapGetPeerBda(esp_bd_addr_t out_bda);
+// Plays the connected prompt for `bda` once per ACL link. Call it when the
+// peer's audio profile is up. A profile that reconnects over the same link,
+// as phones do to change the A2DP codec, stays silent. The disconnected prompt
+// plays when the ACL link itself drops. Call it from Bluetooth callbacks only.
+void BtGapAnnounceConnected(const uint8_t* bda);
 // Discoverable only while no ACL link is up. Always remains connectable.
 void BtGapRefreshScanMode(void);
 
