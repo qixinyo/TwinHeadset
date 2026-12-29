@@ -4,14 +4,21 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
 #include <esp_a2dp_api.h>
+#include <esp_aac_dec.h>
+#include <esp_audio_dec.h>
 #include <esp_bt_defs.h>
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_sbc_dec.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 
 #include "audio_playback.h"
 #include "audio_prompt.h"
@@ -24,8 +31,14 @@ namespace twin_a2dp_sink {
 
 constexpr char kTag[] = "BtA2dpSink";
 constexpr int kMaxA2dpPeers = 2;
+// Encoded A2DP packets waiting for the decoder task.
+constexpr int kRawQueueDepth = 24;
+constexpr int kDecodeTaskStackBytes = 8192;
+constexpr int kDecodeTaskPriority = 12;
 // Media packets between two progress logs, about 32 s at 48 kHz.
 constexpr uint32_t kPcmLogPackets = 2400;
+// Dropped encoded packets between two queue-full logs.
+constexpr uint32_t kRawDropLogPackets = 200;
 // Some sources, mostly computers, keep streaming silence after a pause. Once
 // the output has been silent this long, a waiting source may take its place.
 constexpr uint32_t kSilentHandoverMs = 2000;
@@ -53,8 +66,18 @@ struct A2dpPeer {
   bool format_valid = false;
   uint32_t sample_rate = 44100;
   int channel_count = 2;
+  esp_audio_type_t codec_type = ESP_AUDIO_TYPE_UNSUPPORT;
+  bool aac_plus = false;
   esp_a2d_conn_hdl_t conn_hdl = ESP_A2D_INVALID_CONN_HDL;
   esp_bd_addr_t bda = {0};
+};
+
+// One encoded media packet received from the Bluetooth stack. The stack
+// allocates the audio buffer and lets the application free it after decoding.
+struct EncodedPacket {
+  esp_a2d_conn_hdl_t conn_hdl = ESP_A2D_INVALID_CONN_HDL;
+  uint32_t generation = 0;
+  esp_a2d_audio_buff_t* audio_buf = nullptr;
 };
 
 // Snapshot of the peers at the moment the call route entered. The media
@@ -95,6 +118,11 @@ uint32_t fresh_request_frames = 0;
 // later one waits, connected and streaming, until the first one stops.
 esp_a2d_conn_hdl_t active_hdl = ESP_A2D_INVALID_CONN_HDL;
 esp_a2d_conn_hdl_t format_hdl = ESP_A2D_INVALID_CONN_HDL;
+esp_audio_type_t format_codec = ESP_AUDIO_TYPE_UNSUPPORT;
+bool format_aac_plus = false;
+// Incremented whenever the rendered codec or format changes. Encoded packets
+// carry the generation they were received in so stale packets are discarded.
+uint32_t format_generation = 0;
 A2dpPeer peers[kMaxA2dpPeers];
 CallPeerSnapshot g_call_paused_peers[kMaxA2dpPeers];
 bool g_call_snapshot_active = false;
@@ -106,6 +134,23 @@ bool g_resume_waiting = false;
 esp_bd_addr_t g_resume_preferred_bda = {0};
 DeferredResume g_resume_deferred[kMaxA2dpPeers];
 esp_timer_handle_t g_resume_timer = nullptr;
+
+QueueHandle_t g_raw_queue = nullptr;
+TaskHandle_t g_decode_task = nullptr;
+std::atomic<bool> g_decode_running{false};
+std::atomic<bool> g_raw_enabled{false};
+std::mutex g_raw_queue_mutex;
+uint32_t g_raw_dropped = 0;
+uint32_t g_decode_errors = 0;
+
+// The external A2DP codec path delivers encoded SBC or AAC packets. One
+// shared decoder is opened for the rendered source and replaced on switches.
+std::mutex g_decoder_mutex;
+esp_audio_dec_handle_t g_decoder_handle = nullptr;
+esp_audio_type_t g_decoder_type = ESP_AUDIO_TYPE_UNSUPPORT;
+int g_decoder_rate = 0;
+int g_decoder_channels = 0;
+bool g_decoder_aac_plus = false;
 
 // Formats `bda` as a colon-separated address into `out`.
 void BdaToStr(const uint8_t* bda, char* out, size_t out_size) {
@@ -299,6 +344,182 @@ int SbcChannelCount(const esp_a2d_cie_sbc_t& sbc) {
   return 2;
 }
 
+// Returns the AAC sample rate in Hz encoded by `m24`.
+int M24SampleRate(const esp_a2d_cie_m24_t& m24) {
+  if (m24.samp_freq2 & ESP_A2D_M24_CIE_SF2_96K) {
+    return 96000;
+  }
+  if (m24.samp_freq2 & ESP_A2D_M24_CIE_SF2_88K) {
+    return 88200;
+  }
+  if (m24.samp_freq2 & ESP_A2D_M24_CIE_SF2_64K) {
+    return 64000;
+  }
+  if (m24.samp_freq2 & ESP_A2D_M24_CIE_SF2_48K) {
+    return 48000;
+  }
+  if (m24.samp_freq1 & ESP_A2D_M24_CIE_SF1_44K) {
+    return 44100;
+  }
+  if (m24.samp_freq1 & ESP_A2D_M24_CIE_SF1_32K) {
+    return 32000;
+  }
+  if (m24.samp_freq1 & ESP_A2D_M24_CIE_SF1_24K) {
+    return 24000;
+  }
+  if (m24.samp_freq1 & ESP_A2D_M24_CIE_SF1_22K) {
+    return 22050;
+  }
+  if (m24.samp_freq1 & ESP_A2D_M24_CIE_SF1_16K) {
+    return 16000;
+  }
+  if (m24.samp_freq1 & ESP_A2D_M24_CIE_SF1_12K) {
+    return 12000;
+  }
+  if (m24.samp_freq1 & ESP_A2D_M24_CIE_SF1_11K) {
+    return 11025;
+  }
+  if (m24.samp_freq1 & ESP_A2D_M24_CIE_SF1_8K) {
+    return 8000;
+  }
+  return 44100;
+}
+
+// Returns the PCM channel count encoded by `m24`.
+int M24ChannelCount(const esp_a2d_cie_m24_t& m24) {
+  if (m24.ch & ESP_A2D_M24_CIE_CH_1) {
+    return 1;
+  }
+  return 2;
+}
+
+// Returns whether the negotiated AAC object type needs HE-AAC decoding.
+bool M24AacPlus(const esp_a2d_cie_m24_t& m24) {
+  return (m24.obj_type & (ESP_A2D_M24_CIE_OBJ_TYPE_4_HE_AAC |
+                          ESP_A2D_M24_CIE_OBJ_TYPE_4_HE_AAC_V2)) != 0;
+}
+
+const char* CodecName(esp_audio_type_t type) {
+  if (type == ESP_AUDIO_TYPE_AAC) {
+    return "AAC";
+  }
+  if (type == ESP_AUDIO_TYPE_SBC) {
+    return "SBC";
+  }
+  return "unsupported";
+}
+
+void CloseDecoder() {
+  std::lock_guard<std::mutex> lock(g_decoder_mutex);
+  if (g_decoder_handle != nullptr) {
+    esp_audio_dec_close(g_decoder_handle);
+    g_decoder_handle = nullptr;
+  }
+  g_decoder_type = ESP_AUDIO_TYPE_UNSUPPORT;
+  g_decoder_rate = 0;
+  g_decoder_channels = 0;
+  g_decoder_aac_plus = false;
+}
+
+void ResetDecoder() {
+  std::lock_guard<std::mutex> lock(g_decoder_mutex);
+  if (g_decoder_handle != nullptr) {
+    esp_audio_dec_reset(g_decoder_handle);
+  }
+}
+
+// Opens the decoder matching `peer`. Reuses the open decoder when the codec
+// and format have not changed.
+void ConfigureDecoder(const A2dpPeer& peer) {
+  std::lock_guard<std::mutex> lock(g_decoder_mutex);
+  const int rate = static_cast<int>(peer.sample_rate);
+  if (g_decoder_handle != nullptr && g_decoder_type == peer.codec_type &&
+      g_decoder_rate == rate && g_decoder_channels == peer.channel_count &&
+      g_decoder_aac_plus == peer.aac_plus) {
+    return;
+  }
+  if (g_decoder_handle != nullptr) {
+    esp_audio_dec_close(g_decoder_handle);
+    g_decoder_handle = nullptr;
+  }
+  g_decoder_type = ESP_AUDIO_TYPE_UNSUPPORT;
+  g_decoder_rate = 0;
+  g_decoder_channels = 0;
+  g_decoder_aac_plus = false;
+
+  esp_audio_dec_cfg_t config = {};
+  esp_sbc_dec_cfg_t sbc_cfg = {};
+  esp_aac_dec_cfg_t aac_cfg = {};
+  if (peer.codec_type == ESP_AUDIO_TYPE_SBC) {
+    sbc_cfg.sbc_mode = ESP_SBC_MODE_STD;
+    sbc_cfg.ch_num = static_cast<uint8_t>(peer.channel_count);
+    sbc_cfg.enable_plc = true;
+    config.type = ESP_AUDIO_TYPE_SBC;
+    config.cfg = &sbc_cfg;
+    config.cfg_sz = sizeof(sbc_cfg);
+    if (esp_audio_dec_check_audio_type(ESP_AUDIO_TYPE_SBC) !=
+        ESP_AUDIO_ERR_OK) {
+      esp_sbc_dec_register();
+    }
+  } else if (peer.codec_type == ESP_AUDIO_TYPE_AAC) {
+    aac_cfg.sample_rate = static_cast<int32_t>(peer.sample_rate);
+    aac_cfg.channel = static_cast<uint8_t>(peer.channel_count);
+    aac_cfg.bits_per_sample = ESP_AUDIO_BIT16;
+    aac_cfg.no_adts_header = true;
+    aac_cfg.aac_plus_enable = peer.aac_plus;
+    config.type = ESP_AUDIO_TYPE_AAC;
+    config.cfg = &aac_cfg;
+    config.cfg_sz = sizeof(aac_cfg);
+    if (esp_audio_dec_check_audio_type(ESP_AUDIO_TYPE_AAC) !=
+        ESP_AUDIO_ERR_OK) {
+      esp_aac_dec_register();
+    }
+  } else {
+    ESP_LOGW(kTag, "unsupported A2DP decoder codec=%d",
+             static_cast<int>(peer.codec_type));
+    return;
+  }
+
+  const esp_audio_err_t ret = esp_audio_dec_open(&config, &g_decoder_handle);
+  if (ret != ESP_AUDIO_ERR_OK) {
+    g_decoder_handle = nullptr;
+    ESP_LOGE(kTag, "decoder open failed codec=%s rate=%d channels=%d err=%d",
+             CodecName(peer.codec_type), rate, peer.channel_count,
+             static_cast<int>(ret));
+    return;
+  }
+  g_decoder_type = peer.codec_type;
+  g_decoder_rate = rate;
+  g_decoder_channels = peer.channel_count;
+  g_decoder_aac_plus = peer.aac_plus;
+  ESP_LOGI(kTag, "decoder open codec=%s rate=%d channels=%d aac_plus=%d",
+           CodecName(peer.codec_type), rate, peer.channel_count,
+           peer.aac_plus ? 1 : 0);
+}
+
+// Drops every encoded packet waiting in the decoder input queue. Caller may
+// hold g_peers_mutex.
+void FlushRawQueue() {
+  std::lock_guard<std::mutex> lock(g_raw_queue_mutex);
+  if (g_raw_queue == nullptr) {
+    return;
+  }
+  EncodedPacket packet = {};
+  while (xQueueReceive(g_raw_queue, &packet, 0) == pdTRUE) {
+    if (packet.audio_buf != nullptr) {
+      esp_a2d_audio_buff_free(packet.audio_buf);
+    }
+  }
+}
+
+bool EnqueueRawPacket(const EncodedPacket& packet) {
+  std::lock_guard<std::mutex> lock(g_raw_queue_mutex);
+  if (!g_raw_enabled.load() || g_raw_queue == nullptr) {
+    return false;
+  }
+  return xQueueSend(g_raw_queue, &packet, 0) == pdTRUE;
+}
+
 void RefreshConnectedFlag() { connected = ConnectedPeerCount() > 0; }
 
 // Applies the cached codec of the confirmed output source.
@@ -310,17 +531,28 @@ void ApplyPeerFormat(const A2dpPeer& peer) {
              static_cast<unsigned>(peer.conn_hdl));
     return;
   }
-  if (format_hdl == peer.conn_hdl && sample_rate == peer.sample_rate &&
-      channel_count == peer.channel_count) {
-    return;
+  const bool changed =
+      format_hdl != peer.conn_hdl || sample_rate != peer.sample_rate ||
+      channel_count != peer.channel_count || format_codec != peer.codec_type ||
+      format_aac_plus != peer.aac_plus;
+  if (changed) {
+    sample_rate = peer.sample_rate;
+    channel_count = peer.channel_count;
+    format_hdl = peer.conn_hdl;
+    format_codec = peer.codec_type;
+    format_aac_plus = peer.aac_plus;
+    ++format_generation;
+    FlushRawQueue();
+    AudioPlaybackBeginSourceSwitch(static_cast<int>(sample_rate),
+                                   channel_count);
+    ESP_LOGI(kTag,
+             "active source %s handle=%u codec=%s rate=%" PRIu32
+             " channels=%d aac_plus=%d",
+             bda_str, static_cast<unsigned>(peer.conn_hdl),
+             CodecName(peer.codec_type), sample_rate, channel_count,
+             peer.aac_plus ? 1 : 0);
   }
-  sample_rate = peer.sample_rate;
-  channel_count = peer.channel_count;
-  format_hdl = peer.conn_hdl;
-  AudioPlaybackBeginSourceSwitch(static_cast<int>(sample_rate), channel_count);
-  ESP_LOGI(kTag, "active source %s handle=%u rate=%" PRIu32 " channels=%d",
-           bda_str, static_cast<unsigned>(peer.conn_hdl), sample_rate,
-           channel_count);
+  ConfigureDecoder(peer);
 }
 
 void ConfirmOutput(A2dpPeer* peer) {
@@ -344,11 +576,16 @@ void ConfirmOutput(A2dpPeer* peer) {
 void ClearOutput() {
   active_hdl = ESP_A2D_INVALID_CONN_HDL;
   format_hdl = ESP_A2D_INVALID_CONN_HDL;
+  format_codec = ESP_AUDIO_TYPE_UNSUPPORT;
+  format_aac_plus = false;
+  ++format_generation;
   streaming = false;
   silent_frames = 0;
   output_heard = false;
   fresh_request_frames = 0;
   BtAvrcpSetOutputPeer(ESP_A2D_INVALID_CONN_HDL);
+  FlushRawQueue();
+  CloseDecoder();
   AudioPlaybackFlush();
 }
 
@@ -414,7 +651,58 @@ void HandleAudioStopped(A2dpPeer* peer) {
     return;
   }
   streaming = false;
+  FlushRawQueue();
+  ResetDecoder();
   AudioPlaybackFlush();
+}
+
+// Registers the sink codecs offered to A2DP sources. SEID 0 advertises AAC
+// followed by SBC on SEID 1, so AAC is preferred when both sides support it.
+void RegisterSinkEndpoints() {
+  esp_a2d_mcc_t aac = {};
+  aac.type = ESP_A2D_MCT_M24;
+  aac.cie.m24_info.drc = ESP_A2D_M24_CIE_DRC_NS;
+  aac.cie.m24_info.obj_type =
+      ESP_A2D_M24_CIE_OBJ_TYPE_2_AAC_LC | ESP_A2D_M24_CIE_OBJ_TYPE_4_AAC_LC |
+      ESP_A2D_M24_CIE_OBJ_TYPE_4_HE_AAC | ESP_A2D_M24_CIE_OBJ_TYPE_4_HE_AAC_V2;
+  aac.cie.m24_info.samp_freq1 =
+      ESP_A2D_M24_CIE_SF1_8K | ESP_A2D_M24_CIE_SF1_11K |
+      ESP_A2D_M24_CIE_SF1_12K | ESP_A2D_M24_CIE_SF1_16K |
+      ESP_A2D_M24_CIE_SF1_22K | ESP_A2D_M24_CIE_SF1_24K |
+      ESP_A2D_M24_CIE_SF1_32K | ESP_A2D_M24_CIE_SF1_44K;
+  aac.cie.m24_info.samp_freq2 =
+      ESP_A2D_M24_CIE_SF2_48K | ESP_A2D_M24_CIE_SF2_64K |
+      ESP_A2D_M24_CIE_SF2_88K | ESP_A2D_M24_CIE_SF2_96K;
+  aac.cie.m24_info.ch = ESP_A2D_M24_CIE_CH_1 | ESP_A2D_M24_CIE_CH_2;
+  aac.cie.m24_info.vbr = ESP_A2D_M24_CIE_VBR_SUPPORT;
+  aac.cie.m24_info.br1 = 0x7F & ESP_A2D_M24_CIE_BR1_MSK;
+  aac.cie.m24_info.br2 = 0xFF & ESP_A2D_M24_CIE_BR2_MSK;
+  aac.cie.m24_info.br3 = 0xFF & ESP_A2D_M24_CIE_BR3_MSK;
+  esp_err_t err = esp_a2d_sink_register_stream_endpoint(0, &aac);
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "register AAC SEP failed: %s", esp_err_to_name(err));
+  }
+
+  esp_a2d_mcc_t sbc = {};
+  sbc.type = ESP_A2D_MCT_SBC;
+  sbc.cie.sbc_info.samp_freq = ESP_A2D_SBC_CIE_SF_16K | ESP_A2D_SBC_CIE_SF_32K |
+                               ESP_A2D_SBC_CIE_SF_44K | ESP_A2D_SBC_CIE_SF_48K;
+  sbc.cie.sbc_info.ch_mode =
+      ESP_A2D_SBC_CIE_CH_MODE_MONO | ESP_A2D_SBC_CIE_CH_MODE_DUAL_CHANNEL |
+      ESP_A2D_SBC_CIE_CH_MODE_STEREO | ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO;
+  sbc.cie.sbc_info.block_len =
+      ESP_A2D_SBC_CIE_BLOCK_LEN_4 | ESP_A2D_SBC_CIE_BLOCK_LEN_8 |
+      ESP_A2D_SBC_CIE_BLOCK_LEN_12 | ESP_A2D_SBC_CIE_BLOCK_LEN_16;
+  sbc.cie.sbc_info.num_subbands =
+      ESP_A2D_SBC_CIE_NUM_SUBBANDS_4 | ESP_A2D_SBC_CIE_NUM_SUBBANDS_8;
+  sbc.cie.sbc_info.alloc_mthd =
+      ESP_A2D_SBC_CIE_ALLOC_MTHD_SNR | ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS;
+  sbc.cie.sbc_info.min_bitpool = 2;
+  sbc.cie.sbc_info.max_bitpool = 250;
+  err = esp_a2d_sink_register_stream_endpoint(1, &sbc);
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "register SBC SEP failed: %s", esp_err_to_name(err));
+  }
 }
 
 // Handles A2DP connection, audio, codec, and active-source events.
@@ -501,23 +789,35 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
           EnsurePeer(param->audio_cfg.remote_bda, param->audio_cfg.conn_hdl);
       uint32_t cfg_rate = sample_rate;
       int cfg_channels = channel_count;
+      esp_audio_type_t cfg_codec = ESP_AUDIO_TYPE_UNSUPPORT;
+      bool cfg_aac_plus = false;
       if (param->audio_cfg.mcc.type == ESP_A2D_MCT_SBC) {
         cfg_rate = static_cast<uint32_t>(
             SbcSampleRate(param->audio_cfg.mcc.cie.sbc_info));
         cfg_channels = SbcChannelCount(param->audio_cfg.mcc.cie.sbc_info);
+        cfg_codec = ESP_AUDIO_TYPE_SBC;
+      } else if (param->audio_cfg.mcc.type == ESP_A2D_MCT_M24) {
+        cfg_rate = static_cast<uint32_t>(
+            M24SampleRate(param->audio_cfg.mcc.cie.m24_info));
+        cfg_channels = M24ChannelCount(param->audio_cfg.mcc.cie.m24_info);
+        cfg_codec = ESP_AUDIO_TYPE_AAC;
+        cfg_aac_plus = M24AacPlus(param->audio_cfg.mcc.cie.m24_info);
       }
-      if (peer != nullptr) {
+      if (peer != nullptr && cfg_codec != ESP_AUDIO_TYPE_UNSUPPORT) {
         peer->sample_rate = cfg_rate;
         peer->channel_count = cfg_channels;
+        peer->codec_type = cfg_codec;
+        peer->aac_plus = cfg_aac_plus;
         peer->format_valid = true;
       }
       char bda_str[18] = {0};
       BdaToStr(param->audio_cfg.remote_bda, bda_str, sizeof(bda_str));
       ESP_LOGI(kTag,
-               "codec cfg handle=%u [%s] type=%d sample_rate=%" PRIu32
-               " channels=%d",
+               "codec cfg handle=%u [%s] type=%d codec=%s sample_rate=%" PRIu32
+               " channels=%d aac_plus=%d",
                static_cast<unsigned>(param->audio_cfg.conn_hdl), bda_str,
-               param->audio_cfg.mcc.type, cfg_rate, cfg_channels);
+               param->audio_cfg.mcc.type, CodecName(cfg_codec), cfg_rate,
+               cfg_channels, cfg_aac_plus ? 1 : 0);
       // A later source only caches its format until it becomes active.
       if (peer != nullptr && (active_hdl == ESP_A2D_INVALID_CONN_HDL ||
                               peer->conn_hdl == active_hdl)) {
@@ -547,6 +847,8 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
       if (!active.active) {
         ESP_LOGI(kTag, "no A2DP source is being rendered");
         streaming = false;
+        FlushRawQueue();
+        ResetDecoder();
         AudioPlaybackFlush();
         break;
       }
@@ -562,8 +864,14 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
                    ? "init"
                    : "deinit");
       if (param->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS) {
+        RegisterSinkEndpoints();
         esp_a2d_sink_get_delay_value();
       }
+      break;
+    case ESP_A2D_SEP_REG_STATE_EVT:
+      ESP_LOGI(kTag, "SEP register seid=%u state=%d",
+               static_cast<unsigned>(param->a2d_sep_reg_stat.seid),
+               static_cast<int>(param->a2d_sep_reg_stat.reg_state));
       break;
     case ESP_A2D_SNK_GET_DELAY_VALUE_EVT:
       // Requested once at profile init, after A2DP registration set its CoD.
@@ -591,8 +899,8 @@ bool IsSilent(const int16_t* samples, uint32_t count) {
   return true;
 }
 
-// Lets a waiting source take over from one that only streams silence. Runs in
-// the same task as A2dpCb, so the peer table needs no lock.
+// Lets a waiting source take over from one that only streams silence. Runs on
+// the decoder task with g_peers_mutex held.
 void CheckSilentHandover(const uint8_t* data, uint32_t len) {
   const uint32_t samples = len / sizeof(int16_t);
   const uint32_t frames = samples / static_cast<uint32_t>(channel_count);
@@ -631,25 +939,24 @@ void CheckSilentHandover(const uint8_t* data, uint32_t len) {
   }
 }
 
-// Copies decoded PCM into the playback path. The callback buffer is reused
-// by the Bluetooth stack after this function returns. The stack only delivers
-// PCM from the currently rendered source.
-void A2dpDataCb(const uint8_t* data, uint32_t len) {
+// Copies decoded PCM into the playback path. Stale packets from a previous
+// source or codec generation are dropped.
+void PushDecodedPcm(esp_a2d_conn_hdl_t conn_hdl, uint32_t generation,
+                    const uint8_t* data, uint32_t len) {
   if (data == nullptr || len == 0) {
     return;
   }
-  // The stream and link stay up during a call; only the PCM is dropped so the
-  // phone cannot mix media into the call.
   if (BtHfClientIsCallRouteActive()) {
-    const uint32_t dropped = g_call_dropped_packets.fetch_add(1) + 1;
-    if (dropped == 1 || (dropped % kCallDropLogPackets) == 0) {
-      ESP_LOGI(kTag, "call route active, dropped %" PRIu32 " A2DP packets",
-               dropped);
-    }
     return;
   }
-
   std::lock_guard<std::recursive_mutex> lock(g_peers_mutex);
+  if (generation != format_generation) {
+    return;
+  }
+  if (active_hdl != ESP_A2D_INVALID_CONN_HDL &&
+      conn_hdl != ESP_A2D_INVALID_CONN_HDL && conn_hdl != active_hdl) {
+    return;
+  }
   ++pcm_packets;
   pcm_bytes += len;
   esp_err_t err = AudioPlaybackPushPcm(data, len);
@@ -661,6 +968,187 @@ void A2dpDataCb(const uint8_t* data, uint32_t len) {
              pcm_packets, pcm_bytes, sample_rate);
   }
   CheckSilentHandover(data, len);
+}
+
+// Decodes one encoded SBC or AAC packet and pushes each decoded frame to the
+// playback path. The decoder mutex is released before PushDecodedPcm() takes
+// g_peers_mutex, keeping the lock order consistent with A2dpCb().
+void DecodeEncodedPacket(const EncodedPacket& packet, uint8_t** out_buf,
+                         uint32_t* out_size) {
+  esp_audio_dec_in_raw_t in_raw = {};
+  in_raw.buffer = packet.audio_buf->data;
+  in_raw.len = packet.audio_buf->data_len;
+  while (in_raw.len > 0) {
+    if (!g_decode_running.load() || BtHfClientIsCallRouteActive()) {
+      break;
+    }
+    uint32_t decoded_size = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_decoder_mutex);
+      if (g_decoder_handle == nullptr) {
+        break;
+      }
+      esp_audio_dec_out_frame_t out_frame = {};
+      out_frame.buffer = *out_buf;
+      out_frame.len = *out_size;
+      const esp_audio_err_t ret =
+          esp_audio_dec_process(g_decoder_handle, &in_raw, &out_frame);
+      if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+        uint32_t needed = out_frame.needed_size;
+        if (needed <= *out_size) {
+          needed = *out_size * 2;
+        }
+        uint8_t* grown = static_cast<uint8_t*>(realloc(*out_buf, needed));
+        if (grown == nullptr) {
+          ESP_LOGE(kTag, "decoder buffer grow to %" PRIu32 " failed", needed);
+          break;
+        }
+        *out_buf = grown;
+        *out_size = needed;
+        continue;
+      }
+      if (ret != ESP_AUDIO_ERR_OK) {
+        ++g_decode_errors;
+        if (g_decode_errors == 1 || (g_decode_errors % 100) == 0) {
+          ESP_LOGW(kTag, "decode failed: %d (%" PRIu32 " errors)",
+                   static_cast<int>(ret), g_decode_errors);
+        }
+        break;
+      }
+      decoded_size = out_frame.decoded_size;
+    }
+    if (decoded_size > 0) {
+      PushDecodedPcm(packet.conn_hdl, packet.generation, *out_buf,
+                     decoded_size);
+    }
+    if (in_raw.consumed == 0) {
+      break;
+    }
+    in_raw.buffer += in_raw.consumed;
+    in_raw.len -= in_raw.consumed;
+  }
+}
+
+void DecoderTask(void* /*arg*/) {
+  constexpr uint32_t kInitialBufferBytes = 8192;
+  uint32_t buffer_bytes = kInitialBufferBytes;
+  uint8_t* out_buf = static_cast<uint8_t*>(malloc(buffer_bytes));
+  if (out_buf == nullptr) {
+    ESP_LOGE(kTag, "decoder buffer alloc failed");
+  }
+  while (g_decode_running.load()) {
+    EncodedPacket packet = {};
+    if (g_raw_queue == nullptr ||
+        xQueueReceive(g_raw_queue, &packet, pdMS_TO_TICKS(20)) != pdTRUE) {
+      continue;
+    }
+    if (packet.audio_buf == nullptr) {
+      continue;
+    }
+    bool usable = out_buf != nullptr && !BtHfClientIsCallRouteActive();
+    if (usable) {
+      std::lock_guard<std::recursive_mutex> lock(g_peers_mutex);
+      if (packet.generation != format_generation) {
+        usable = false;
+      }
+      if (active_hdl != ESP_A2D_INVALID_CONN_HDL &&
+          packet.conn_hdl != ESP_A2D_INVALID_CONN_HDL &&
+          packet.conn_hdl != active_hdl) {
+        usable = false;
+      }
+    }
+    if (usable && packet.audio_buf->data != nullptr &&
+        packet.audio_buf->data_len > 0) {
+      DecodeEncodedPacket(packet, &out_buf, &buffer_bytes);
+    }
+    esp_a2d_audio_buff_free(packet.audio_buf);
+  }
+  free(out_buf);
+  g_decode_task = nullptr;
+  vTaskDelete(nullptr);
+}
+
+// Receives an encoded packet from the external A2DP codec path. The buffer
+// stays owned by the application until the decoder task frees it.
+void A2dpRawAudioDataCb(esp_a2d_conn_hdl_t conn_hdl,
+                        esp_a2d_audio_buff_t* audio_buf) {
+  if (audio_buf == nullptr) {
+    return;
+  }
+  if (audio_buf->data == nullptr || audio_buf->data_len == 0) {
+    esp_a2d_audio_buff_free(audio_buf);
+    return;
+  }
+  // The stream and link stay up during a call; only the media packets are
+  // dropped so the phone cannot mix media into the call.
+  if (BtHfClientIsCallRouteActive()) {
+    const uint32_t dropped = g_call_dropped_packets.fetch_add(1) + 1;
+    if (dropped == 1 || (dropped % kCallDropLogPackets) == 0) {
+      ESP_LOGI(kTag, "call route active, dropped %" PRIu32 " A2DP packets",
+               dropped);
+    }
+    esp_a2d_audio_buff_free(audio_buf);
+    return;
+  }
+  if (!g_raw_enabled.load()) {
+    esp_a2d_audio_buff_free(audio_buf);
+    return;
+  }
+  EncodedPacket packet = {};
+  packet.conn_hdl = conn_hdl;
+  packet.audio_buf = audio_buf;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_peers_mutex);
+    if (active_hdl != ESP_A2D_INVALID_CONN_HDL &&
+        conn_hdl != ESP_A2D_INVALID_CONN_HDL && conn_hdl != active_hdl) {
+      esp_a2d_audio_buff_free(audio_buf);
+      return;
+    }
+    packet.generation = format_generation;
+  }
+  if (!EnqueueRawPacket(packet)) {
+    ++g_raw_dropped;
+    if (g_raw_dropped == 1 || (g_raw_dropped % kRawDropLogPackets) == 0) {
+      ESP_LOGW(kTag, "raw audio queue full, dropped %" PRIu32 " packets",
+               g_raw_dropped);
+    }
+    esp_a2d_audio_buff_free(audio_buf);
+  }
+}
+
+esp_err_t StartDecoderPipeline() {
+  g_raw_queue = xQueueCreate(kRawQueueDepth, sizeof(EncodedPacket));
+  if (g_raw_queue == nullptr) {
+    return ESP_ERR_NO_MEM;
+  }
+  g_decode_running.store(true);
+  g_raw_enabled.store(true);
+  if (xTaskCreate(DecoderTask, "a2dp_decode", kDecodeTaskStackBytes, nullptr,
+                  kDecodeTaskPriority, &g_decode_task) != pdPASS) {
+    g_decode_running.store(false);
+    g_raw_enabled.store(false);
+    vQueueDelete(g_raw_queue);
+    g_raw_queue = nullptr;
+    return ESP_ERR_NO_MEM;
+  }
+  return ESP_OK;
+}
+
+void StopDecoderPipeline() {
+  g_raw_enabled.store(false);
+  g_decode_running.store(false);
+  for (int i = 0; i < 100 && g_decode_task != nullptr; ++i) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  FlushRawQueue();
+  {
+    std::lock_guard<std::mutex> lock(g_raw_queue_mutex);
+    if (g_raw_queue != nullptr) {
+      vQueueDelete(g_raw_queue);
+      g_raw_queue = nullptr;
+    }
+  }
+  CloseDecoder();
 }
 
 }  // namespace
@@ -685,8 +1173,17 @@ esp_err_t BtA2dpSinkInit(void) {
     return err;
   }
 
-  err = esp_a2d_sink_register_data_callback(A2dpDataCb);
+  g_raw_dropped = 0;
+  g_decode_errors = 0;
+  err = StartDecoderPipeline();
   if (err != ESP_OK) {
+    ESP_LOGE(kTag, "decoder pipeline start failed: %s", esp_err_to_name(err));
+    return err;
+  }
+
+  err = esp_a2d_sink_register_audio_data_callback(A2dpRawAudioDataCb);
+  if (err != ESP_OK) {
+    StopDecoderPipeline();
     return err;
   }
 
@@ -697,6 +1194,7 @@ esp_err_t BtA2dpSinkInit(void) {
   err = esp_timer_create(&timer_args, &resume_timer);
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "resume timer create failed: %s", esp_err_to_name(err));
+    StopDecoderPipeline();
     return err;
   }
   g_resume_timer = resume_timer;
@@ -710,6 +1208,7 @@ esp_err_t BtA2dpSinkDeinit(void) {
   if (!inited) {
     return ESP_OK;
   }
+  StopDecoderPipeline();
   esp_timer_handle_t resume_timer = nullptr;
   {
     std::lock_guard<std::recursive_mutex> lock(g_peers_mutex);
@@ -768,6 +1267,8 @@ void BtA2dpSinkEnterCallRoute(void) {
   // codec, and drop whatever is still queued.
   AudioPlaybackSetCallRouteActive(true);
   AudioPlaybackFlush();
+  FlushRawQueue();
+  ResetDecoder();
 
   int paused = 0;
   for (int i = 0; i < kMaxA2dpPeers; ++i) {
@@ -798,6 +1299,8 @@ void BtA2dpSinkExitCallRoute(void) {
   const uint32_t dropped = g_call_dropped_packets.exchange(0);
   AudioPlaybackSetCallRouteActive(false);
   AudioPlaybackFlush();
+  FlushRawQueue();
+  ResetDecoder();
 
   DeferredResume targets[kMaxA2dpPeers];
   int target_count = 0;
