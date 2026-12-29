@@ -17,11 +17,11 @@ inline constexpr AudioCodecTypeId kAudioCodecType = kAudioCodecTypeEs8311;
 inline constexpr int kAudioOutputSampleRate = 44100;
 inline constexpr int kAudioInputSampleRate = 44100;
 
-// Shared I2C bus for ES8311 and ES7243.
+// Shared I2C bus for ES8311 and ES7243E.
 inline constexpr gpio_num_t kAudioCodecI2cSda = GPIO_NUM_18;
 inline constexpr gpio_num_t kAudioCodecI2cScl = GPIO_NUM_23;
 inline constexpr uint8_t kAudioCodecI2cAddr = 0x18;
-inline constexpr uint8_t kAudioAdcI2cAddr = 0x13;
+inline constexpr uint8_t kAudioAdcI2cAddr = 0x10;
 inline constexpr gpio_num_t kAudioCodecPaPin = GPIO_NUM_21;  // PA_CTRL, NS4150
 
 // ES8311 playback path on I2S0.
@@ -31,7 +31,7 @@ inline constexpr gpio_num_t kAudioI2sGpioWs = GPIO_NUM_25;
 inline constexpr gpio_num_t kAudioI2sGpioDout = GPIO_NUM_26;  // I2S0_DSDIN
 inline constexpr gpio_num_t kAudioI2sGpioDin = GPIO_NUM_35;   // I2S0_ASDOUT
 
-// ES7243 microphone ADC on I2S1. MCLK is shared with GPIO0.
+// ES7243E microphone ADC on I2S1. MCLK is shared with GPIO0.
 inline constexpr gpio_num_t kAudioAdcI2sGpioMclk = GPIO_NUM_0;
 inline constexpr gpio_num_t kAudioAdcI2sGpioBclk = GPIO_NUM_32;
 inline constexpr gpio_num_t kAudioAdcI2sGpioWs = GPIO_NUM_33;

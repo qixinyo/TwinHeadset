@@ -5,8 +5,9 @@ set(SOURCES
     "audio/audio_i2c_bus.cc"
     "audio/audio_playback.cc"
     "audio/audio_prompt.cc"
+    "audio/call_audio.cc"
     "audio/codecs/es8311_audio_codec.cc"
-    "audio/codecs/es7243_audio_codec.cc"
+    "audio/codecs/es7243e_audio_codec.cc"
     "audio/codecs/es8374_audio_codec.cc"
     "audio/codecs/es8388_audio_codec.cc"
     "audio/codecs/es8389_audio_codec.cc"
@@ -16,6 +17,7 @@ set(SOURCES
     "bt_sink/bt_gap.cc"
     "bt_sink/bt_a2dp_sink.cc"
     "bt_sink/bt_avrcp.cc"
+    "bt_sink/bt_hf_client.cc"
     "bt_sink/bt_control.cc"
 )
 

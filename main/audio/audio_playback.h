@@ -39,6 +39,16 @@ void AudioPlaybackEndPrompt();
 // count. Used by the prompt player while A2DP output is paused.
 esp_err_t AudioPlaybackWriteOutput(const int16_t* data, int samples);
 
+// Enters or leaves the call audio route. While active, only the call audio
+// module may write the codec: A2DP PCM and prompt output are dropped. Both
+// transitions flush buffered media.
+void AudioPlaybackSetCallRouteActive(bool active);
+bool AudioPlaybackIsCallRouteActive();
+
+// Writes call audio or local ringtone PCM at the output sample rate and
+// channel count. Only accepted while the call route is active.
+esp_err_t AudioPlaybackWriteCallOutput(const int16_t* data, int samples);
+
 }  // namespace twin_a2dp_sink
 
 #endif  // TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_PLAYBACK_H_

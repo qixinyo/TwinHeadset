@@ -43,18 +43,9 @@ esp_err_t Es8311AudioCodec::Initialize() {
     return ESP_ERR_INVALID_ARG;
   }
 
-  if (config_.pa_pin != GPIO_NUM_NC) {
-    gpio_config_t pa_cfg = {};
-    pa_cfg.pin_bit_mask = 1ULL << config_.pa_pin;
-    pa_cfg.mode = GPIO_MODE_OUTPUT;
-    esp_err_t err = gpio_config(&pa_cfg);
-    if (err != ESP_OK) {
-      ESP_LOGE(kTag, "PA GPIO config failed: %s", esp_err_to_name(err));
-      return err;
-    }
-    SetPaEnabled(false);
-  }
-
+  // The ES8311 codec interface configures the PA pin during es8311_codec_new()
+  // and drives it from the codec enable path. Configuring it here as well
+  // reserves the pin twice and triggers a GPIO conflict warning.
   esp_err_t err = CreateDuplexChannels();
   if (err != ESP_OK) {
     Release();

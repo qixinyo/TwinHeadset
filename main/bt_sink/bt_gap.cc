@@ -34,12 +34,15 @@ constexpr int64_t kPasskeyHoldUs = 90LL * 1000000LL;
 // One announcement takes about 8 seconds; do not queue the same code twice.
 constexpr int64_t kRepeatSpeechUs = 10LL * 1000000LL;
 // How long a bonded peer may take to use its stored link key before it counts
-// as pairing again. Normal reconnects reach A2DP about 0.5 s after the ACL link.
+// as pairing again. Normal reconnects reach A2DP about 0.5 s after the ACL
+// link.
 constexpr TickType_t kBondedWaitTicks = pdMS_TO_TICKS(1500);
 // Values Bluedroid uses for link roles and for a refused role switch.
 constexpr uint8_t kRoleMaster = 0x00;     // HCI_ROLE_MASTER
 constexpr uint8_t kRoleSlave = 0x01;      // HCI_ROLE_SLAVE
 constexpr uint8_t kSwitchRefused = 0x04;  // BTM_MODE_UNSUPPORTED
+// Wearable Headset minor class (0x01) under the Audio/Video major class.
+constexpr uint8_t kMinorWearableHeadset = 0x01;
 
 namespace {
 
@@ -673,6 +676,23 @@ esp_err_t BtGapDeinit(void) {
   esp_bt_controller_deinit();
   stack_ready = false;
   ClearAcl();
+  return ESP_OK;
+}
+
+esp_err_t BtGapSetHeadsetClass(void) {
+  // Audio/Video major, Wearable Headset minor. HFP needs a headset minor
+  // class with a microphone; A2DP alone registers Loudspeaker.
+  esp_bt_cod_t cod = {};
+  cod.major = ESP_BT_COD_MAJOR_DEV_AV;
+  cod.minor = kMinorWearableHeadset;
+  const esp_err_t err = esp_bt_gap_set_cod(cod, ESP_BT_SET_COD_MAJOR_MINOR);
+  if (err != ESP_OK) {
+    ESP_LOGW(kTag, "set device class failed: %s", esp_err_to_name(err));
+    return err;
+  }
+  ESP_LOGI(kTag, "device class major=0x%02x minor=0x%02x",
+           static_cast<unsigned>(ESP_BT_COD_MAJOR_DEV_AV),
+           static_cast<unsigned>(kMinorWearableHeadset));
   return ESP_OK;
 }
 

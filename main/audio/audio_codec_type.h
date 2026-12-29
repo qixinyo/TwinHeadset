@@ -9,7 +9,7 @@ extern "C" {
 typedef enum {
   kAudioCodecTypeNone = 0,
   kAudioCodecTypeEs8311,
-  kAudioCodecTypeEs7243,
+  kAudioCodecTypeEs7243e,
   kAudioCodecTypeEs8374,
   kAudioCodecTypeEs8388,
   kAudioCodecTypeEs8389,
@@ -25,7 +25,7 @@ const char* AudioCodecTypeName(AudioCodecTypeId type);
 enum class AudioCodecType {
   kNone = kAudioCodecTypeNone,
   kEs8311 = kAudioCodecTypeEs8311,
-  kEs7243 = kAudioCodecTypeEs7243,
+  kEs7243e = kAudioCodecTypeEs7243e,
   kEs8374 = kAudioCodecTypeEs8374,
   kEs8388 = kAudioCodecTypeEs8388,
   kEs8389 = kAudioCodecTypeEs8389,

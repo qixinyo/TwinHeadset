@@ -22,6 +22,12 @@ esp_err_t BtGapInit(void);
 // Tears down the GAP stack.
 esp_err_t BtGapDeinit(void);
 
+// Sets the Class of Device to Audio/Video major and Wearable Headset minor.
+// Call it once after every audio profile has registered, because HFP and A2DP
+// registration overwrite the class. The service bits set by the stack are
+// kept.
+esp_err_t BtGapSetHeadsetClass(void);
+
 // Sets scan mode. Connectable in both cases; discoverable only when `enable`.
 esp_err_t BtGapSetDiscoverable(bool enable);
 // Starts inquiry for `inquiry_len` units. Zero selects the default length.

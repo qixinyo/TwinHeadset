@@ -4,7 +4,7 @@
 #include <esp_log.h>
 
 #include "audio_codec_type.h"
-#include "es7243_audio_codec.h"
+#include "es7243e_audio_codec.h"
 #include "es8311_audio_codec.h"
 #include "es8374_audio_codec.h"
 #include "es8388_audio_codec.h"
@@ -59,8 +59,8 @@ AudioCodec* AudioCodecCreate(const AudioCodecConfig& config) {
   switch (config.type) {
     case kAudioCodecTypeEs8311:
       return new Es8311AudioCodec(config);
-    case kAudioCodecTypeEs7243:
-      return new Es7243AudioCodec(config);
+    case kAudioCodecTypeEs7243e:
+      return new Es7243eAudioCodec(config);
     case kAudioCodecTypeEs8374:
       return new Es8374AudioCodec(config);
     case kAudioCodecTypeEs8388:

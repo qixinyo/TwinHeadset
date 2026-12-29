@@ -1,6 +1,7 @@
 #include "audio_i2c_bus.h"
 
 #include <cstdint>
+#include <mutex>
 
 #include <driver/i2c_master.h>
 #include <esp_err.h>
@@ -10,16 +11,24 @@ namespace twin_a2dp_sink {
 
 constexpr char kTag[] = "AudioI2cBus";
 
+namespace {
+
+std::mutex g_bus_mutex;
+i2c_master_bus_handle_t g_bus = nullptr;
+
+}  // namespace
+
 esp_err_t AudioI2cBusGetOrCreate(gpio_num_t sda, gpio_num_t scl,
                                  i2c_master_bus_handle_t* bus) {
   if (bus == nullptr) {
     return ESP_ERR_INVALID_ARG;
   }
 
-  i2c_master_bus_handle_t existing = nullptr;
-  if (i2c_master_get_bus_handle(kAudioI2cPort, &existing) == ESP_OK &&
-      existing != nullptr) {
-    *bus = existing;
+  // Cache the bus locally instead of calling i2c_master_get_bus_handle():
+  // the driver logs an error for a port that has not been created yet.
+  std::lock_guard<std::mutex> lock(g_bus_mutex);
+  if (g_bus != nullptr) {
+    *bus = g_bus;
     return ESP_OK;
   }
 
@@ -37,11 +46,14 @@ esp_err_t AudioI2cBusGetOrCreate(gpio_num_t sda, gpio_num_t scl,
               .allow_pd = false,
           },
   };
-  esp_err_t err = i2c_new_master_bus(&bus_cfg, bus);
+  i2c_master_bus_handle_t handle = nullptr;
+  esp_err_t err = i2c_new_master_bus(&bus_cfg, &handle);
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "I2C bus init failed: %s", esp_err_to_name(err));
     return err;
   }
+  g_bus = handle;
+  *bus = g_bus;
   ESP_LOGI(kTag, "I2C bus ready, sda=%d scl=%d", sda, scl);
   return ESP_OK;
 }

@@ -1,21 +1,22 @@
-#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_ES7243_AUDIO_CODEC_H_
-#define TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_ES7243_AUDIO_CODEC_H_
+#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_ES7243E_AUDIO_CODEC_H_
+#define TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_ES7243E_AUDIO_CODEC_H_
+
+#include <mutex>
 
 #include <driver/i2s_std.h>
 #include <esp_codec_dev.h>
 #include <esp_codec_dev_defaults.h>
 #include <esp_err.h>
-#include <mutex>
 
 #include "audio_codec.h"
 
 namespace twin_a2dp_sink {
 
-// ES7243 capture backend. Playback is not implemented.
-class Es7243AudioCodec : public AudioCodec {
+// ES7243E capture backend. Playback is not implemented.
+class Es7243eAudioCodec : public AudioCodec {
  public:
-  explicit Es7243AudioCodec(const AudioCodecConfig& config);
-  ~Es7243AudioCodec() override;
+  explicit Es7243eAudioCodec(const AudioCodecConfig& config);
+  ~Es7243eAudioCodec() override;
 
   esp_err_t Initialize() override;
   esp_err_t SetOutputVolume(int volume) override;
@@ -28,7 +29,7 @@ class Es7243AudioCodec : public AudioCodec {
  private:
   // Creates the I2S RX channel used by the capture path.
   esp_err_t CreateRxChannel();
-  // Creates the ES7243 control, data, and device handles.
+  // Detects the audio ADC and creates its control, data, and device handles.
   esp_err_t CreateCodecDevice();
   // Opens the capture device and applies the current gain.
   esp_err_t OpenInput();
@@ -49,4 +50,4 @@ class Es7243AudioCodec : public AudioCodec {
 
 }  // namespace twin_a2dp_sink
 
-#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_ES7243_AUDIO_CODEC_H_
+#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_ES7243E_AUDIO_CODEC_H_

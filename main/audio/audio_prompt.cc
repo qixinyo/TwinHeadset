@@ -46,16 +46,17 @@ struct EmbeddedClip {
   const uint8_t* end = nullptr;
 };
 
-extern const uint8_t pairing_code_prefix_ogg_start[]
-    asm("_binary_pairing_code_prefix_ogg_start");
-extern const uint8_t pairing_code_prefix_ogg_end[]
-    asm("_binary_pairing_code_prefix_ogg_end");
-extern const uint8_t bt_connected_ogg_start[] asm("_binary_bt_connected_ogg_start");
+extern const uint8_t pairing_code_prefix_ogg_start[] asm(
+    "_binary_pairing_code_prefix_ogg_start");
+extern const uint8_t pairing_code_prefix_ogg_end[] asm(
+    "_binary_pairing_code_prefix_ogg_end");
+extern const uint8_t bt_connected_ogg_start[] asm(
+    "_binary_bt_connected_ogg_start");
 extern const uint8_t bt_connected_ogg_end[] asm("_binary_bt_connected_ogg_end");
-extern const uint8_t bt_disconnected_ogg_start[]
-    asm("_binary_bt_disconnected_ogg_start");
-extern const uint8_t bt_disconnected_ogg_end[]
-    asm("_binary_bt_disconnected_ogg_end");
+extern const uint8_t bt_disconnected_ogg_start[] asm(
+    "_binary_bt_disconnected_ogg_start");
+extern const uint8_t bt_disconnected_ogg_end[] asm(
+    "_binary_bt_disconnected_ogg_end");
 extern const uint8_t digit_0_ogg_start[] asm("_binary_0_ogg_start");
 extern const uint8_t digit_0_ogg_end[] asm("_binary_0_ogg_end");
 extern const uint8_t digit_1_ogg_start[] asm("_binary_1_ogg_start");
@@ -187,8 +188,8 @@ class PromptResampler {
       int16_t sample0 = 0;
       int16_t sample1 = 0;
       if (index < 0) {
-        sample0 = have_last_ ? last_sample_
-                             : MonoSample(input, frames, channels, 0);
+        sample0 =
+            have_last_ ? last_sample_ : MonoSample(input, frames, channels, 0);
       } else {
         sample0 = MonoSample(input, frames, channels, index);
       }
@@ -226,6 +227,9 @@ bool PlayDecodedPcm(PromptResampler* resampler, const uint8_t* pcm, int bytes,
       codec == nullptr) {
     return false;
   }
+  if (AudioPlaybackIsCallRouteActive()) {
+    return false;
+  }
   const int frame_bytes = channels * static_cast<int>(sizeof(int16_t));
   if (frame_bytes <= 0 || bytes < frame_bytes) {
     return true;
@@ -235,6 +239,9 @@ bool PlayDecodedPcm(PromptResampler* resampler, const uint8_t* pcm, int bytes,
   int frame_offset = 0;
   const int16_t* samples = reinterpret_cast<const int16_t*>(pcm);
   while (frame_offset < frames) {
+    if (AudioPlaybackIsCallRouteActive()) {
+      return false;
+    }
     int chunk = frames - frame_offset;
     const int max_in = 512;
     if (chunk > max_in) {
@@ -261,7 +268,6 @@ bool PlayClip(const EmbeddedClip& clip) {
     ESP_LOGE(kTag, "prompt clip is empty");
     return false;
   }
-
   esp_audio_simple_dec_cfg_t cfg = {};
   cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_OGG;
   cfg.dec_cfg = nullptr;
@@ -275,8 +281,8 @@ bool PlayClip(const EmbeddedClip& clip) {
     return false;
   }
 
-  uint8_t* out_buf = static_cast<uint8_t*>(
-      heap_caps_malloc(kDecodeOutBytes, MALLOC_CAP_8BIT));
+  uint8_t* out_buf =
+      static_cast<uint8_t*>(heap_caps_malloc(kDecodeOutBytes, MALLOC_CAP_8BIT));
   if (out_buf == nullptr) {
     ESP_LOGE(kTag, "prompt decode buffer alloc failed");
     esp_audio_simple_dec_close(decoder);
@@ -306,9 +312,9 @@ bool PlayClip(const EmbeddedClip& clip) {
       frame.len = static_cast<uint32_t>(out_capacity);
       dec_err = esp_audio_simple_dec_process(decoder, &raw, &frame);
       if (dec_err == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
-        const uint32_t needed =
-            frame.needed_size > 0 ? frame.needed_size
-                                  : static_cast<uint32_t>(out_capacity * 2);
+        const uint32_t needed = frame.needed_size > 0
+                                    ? frame.needed_size
+                                    : static_cast<uint32_t>(out_capacity * 2);
         uint8_t* grown = static_cast<uint8_t*>(
             heap_caps_realloc(out_buf, needed, MALLOC_CAP_8BIT));
         if (grown == nullptr) {
@@ -401,6 +407,10 @@ void PromptTask(void* /*arg*/) {
   PromptItem item;
   while (running) {
     if (xQueueReceive(prompt_queue, &item, pdMS_TO_TICKS(50)) != pdTRUE) {
+      continue;
+    }
+    if (AudioPlaybackIsCallRouteActive()) {
+      ESP_LOGI(kTag, "prompt skipped, call route active");
       continue;
     }
     AudioPlaybackBeginPrompt();

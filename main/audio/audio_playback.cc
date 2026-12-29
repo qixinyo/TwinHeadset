@@ -1,12 +1,12 @@
 #include "audio_playback.h"
 
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
-#include <atomic>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
@@ -41,6 +41,7 @@ SemaphoreHandle_t output_mutex = nullptr;
 TaskHandle_t playback_task = nullptr;
 std::atomic<bool> running{false};
 std::atomic<bool> prompt_hold{false};
+std::atomic<bool> g_call_route_active{false};
 std::atomic<bool> flush_requested{false};
 std::atomic<bool> switch_pending{false};
 std::atomic<int> stream_sample_rate{44100};
@@ -249,6 +250,9 @@ esp_err_t EnsureOutputEnabled() {
 }
 
 void WriteConverted(const uint8_t* data, int bytes) {
+  if (g_call_route_active.load()) {
+    return;
+  }
   if (!CodecCanPlay()) {
     if (!warned_unsupported) {
       ESP_LOGW(kTag, "codec does not support playback");
@@ -301,7 +305,7 @@ void WriteConverted(const uint8_t* data, int bytes) {
     if (output_mutex != nullptr) {
       xSemaphoreTake(output_mutex, portMAX_DELAY);
     }
-    if (prompt_hold.load()) {
+    if (prompt_hold.load() || g_call_route_active.load()) {
       if (output_mutex != nullptr) {
         xSemaphoreGive(output_mutex);
       }
@@ -405,6 +409,13 @@ void PlaybackTask(void* /*arg*/) {
       vTaskDelay(pdMS_TO_TICKS(kReceiveTimeoutMs));
       continue;
     }
+    if (g_call_route_active.load()) {
+      // Drain queued music and apply pending source switches while the call
+      // owns the output. WriteConverted() drops everything while active.
+      HandlePlaybackBoundary();
+      vTaskDelay(pdMS_TO_TICKS(kReceiveTimeoutMs));
+      continue;
+    }
     HandlePlaybackBoundary();
     const uint32_t generation = format_generation.load();
     if (generation != seen_format_generation) {
@@ -472,6 +483,7 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
   }
 
   switch_pending.store(false);
+  g_call_route_active.store(false);
   running.store(true);
   const BaseType_t created =
       xTaskCreate(PlaybackTask, "audio_playback", kTaskStackBytes, nullptr,
@@ -522,6 +534,7 @@ void AudioPlaybackStop() {
     output_mutex = nullptr;
   }
   prompt_hold.store(false);
+  g_call_route_active.store(false);
   switch_pending.store(false);
   codec = nullptr;
   ResetStreamState();
@@ -569,8 +582,12 @@ esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len) {
   if (data == nullptr || len == 0) {
     return ESP_ERR_INVALID_ARG;
   }
-  // The stream is not played during a prompt. Discard it here instead of
-  // letting the buffer fill up and reporting every packet as an overflow.
+  // The stream is not played during a prompt or a call. Discard it here
+  // instead of letting the buffer fill up and reporting every packet as an
+  // overflow.
+  if (g_call_route_active.load()) {
+    return ESP_OK;
+  }
   if (prompt_hold.load()) {
     prompt_skipped_packets.fetch_add(1);
     return ESP_OK;
@@ -589,8 +606,10 @@ esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len) {
     ++dropped_packets;
     const TickType_t now = xTaskGetTickCount();
     if (now - last_drop_log >= kDropLogTicks) {
-      ESP_LOGW(kTag, "ring buffer full, dropped %" PRIu32
-               " packets since last report", dropped_packets);
+      ESP_LOGW(kTag,
+               "ring buffer full, dropped %" PRIu32
+               " packets since last report",
+               dropped_packets);
       dropped_packets = 0;
       last_drop_log = now;
     }
@@ -624,8 +643,58 @@ esp_err_t AudioPlaybackWriteOutput(const int16_t* data, int samples) {
   if (data == nullptr || samples <= 0) {
     return ESP_ERR_INVALID_ARG;
   }
+  if (g_call_route_active.load()) {
+    return ESP_OK;
+  }
   if (output_mutex != nullptr) {
     xSemaphoreTake(output_mutex, portMAX_DELAY);
+  }
+  if (g_call_route_active.load()) {
+    if (output_mutex != nullptr) {
+      xSemaphoreGive(output_mutex);
+    }
+    return ESP_OK;
+  }
+  esp_err_t err = EnsureOutputEnabled();
+  if (err == ESP_OK) {
+    err = codec->Write(data, samples);
+  }
+  if (output_mutex != nullptr) {
+    xSemaphoreGive(output_mutex);
+  }
+  return err;
+}
+
+void AudioPlaybackSetCallRouteActive(bool active) {
+  const bool previous = g_call_route_active.exchange(active);
+  if (previous == active) {
+    return;
+  }
+  flush_requested.store(true);
+  ESP_LOGI(kTag, "call route %s, A2DP output %s", active ? "active" : "cleared",
+           active ? "muted" : "resumed");
+}
+
+bool AudioPlaybackIsCallRouteActive() { return g_call_route_active.load(); }
+
+esp_err_t AudioPlaybackWriteCallOutput(const int16_t* data, int samples) {
+  if (!running.load() || codec == nullptr) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (data == nullptr || samples <= 0) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  if (!g_call_route_active.load()) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (output_mutex != nullptr) {
+    xSemaphoreTake(output_mutex, portMAX_DELAY);
+  }
+  if (!g_call_route_active.load()) {
+    if (output_mutex != nullptr) {
+      xSemaphoreGive(output_mutex);
+    }
+    return ESP_ERR_INVALID_STATE;
   }
   esp_err_t err = EnsureOutputEnabled();
   if (err == ESP_OK) {

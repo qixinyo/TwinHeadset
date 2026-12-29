@@ -8,8 +8,8 @@ const char* AudioCodecTypeName(AudioCodecTypeId type) {
   switch (type) {
     case kAudioCodecTypeEs8311:
       return "ES8311";
-    case kAudioCodecTypeEs7243:
-      return "ES7243";
+    case kAudioCodecTypeEs7243e:
+      return "ES7243E";
     case kAudioCodecTypeEs8374:
       return "ES8374";
     case kAudioCodecTypeEs8388:
