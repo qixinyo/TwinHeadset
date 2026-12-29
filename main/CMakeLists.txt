@@ -4,6 +4,7 @@ set(SOURCES
     "audio/audio_codec_type.cc"
     "audio/audio_i2c_bus.cc"
     "audio/audio_playback.cc"
+    "audio/audio_prompt.cc"
     "audio/codecs/es8311_audio_codec.cc"
     "audio/codecs/es7243_audio_codec.cc"
     "audio/codecs/es8374_audio_codec.cc"
@@ -51,6 +52,20 @@ list(APPEND INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR})
 idf_component_register(
     SRCS ${SOURCES}
     INCLUDE_DIRS ${INCLUDE_DIRS}
+    EMBED_FILES
+        assets/pairing_code_prefix.ogg
+        assets/bt_connected.ogg
+        assets/bt_disconnected.ogg
+        assets/0.ogg
+        assets/1.ogg
+        assets/2.ogg
+        assets/3.ogg
+        assets/4.ogg
+        assets/5.ogg
+        assets/6.ogg
+        assets/7.ogg
+        assets/8.ogg
+        assets/9.ogg
     PRIV_REQUIRES
         esp_driver_gpio
         esp_driver_i2c
@@ -59,6 +74,12 @@ idf_component_register(
         esp_ringbuf
         bt
         nvs_flash
+        esp_timer
         esp_codec_dev
+        esp_audio_codec
     WHOLE_ARCHIVE
 )
+
+# bt_gap.cc observes raw HCI events by wrapping the VHCI callback registration.
+target_link_options(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=esp_vhci_host_register_callback")

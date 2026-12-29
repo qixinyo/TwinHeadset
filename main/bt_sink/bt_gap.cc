@@ -14,13 +14,28 @@
 #include <esp_err.h>
 #include <esp_gap_bt_api.h>
 #include <esp_log.h>
+#include <esp_random.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 #include <nvs.h>
 #include <nvs_flash.h>
+
+#include "audio_prompt.h"
 
 namespace twin_a2dp_sink {
 
 constexpr char kTag[] = "BtGap";
 constexpr int kMaxAclLinks = 2;
+// Keep the same six-digit code across retries so the announced code stays
+// valid. Each attempt restarts the window; successful pairing ends it.
+constexpr int64_t kPasskeyHoldUs = 90LL * 1000000LL;
+// One announcement takes about 8 seconds; do not queue the same code twice.
+constexpr int64_t kRepeatSpeechUs = 10LL * 1000000LL;
+// How long a bonded peer may take to use its stored link key before it counts
+// as pairing again. Normal reconnects reach A2DP about 0.5 s after the ACL link.
+constexpr TickType_t kBondedWaitTicks = pdMS_TO_TICKS(1500);
 
 namespace {
 
@@ -28,6 +43,14 @@ bool stack_ready = false;
 bool discovering = false;
 esp_bd_addr_t acl_peers[kMaxAclLinks] = {};
 bool acl_used[kMaxAclLinks] = {};
+
+// Pairing code state, shared by GapCb() on the BTC task and the pairing watch
+// task. Guarded by passkey_mux.
+portMUX_TYPE passkey_mux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t session_passkey = 0;
+bool session_passkey_valid = false;
+int64_t session_passkey_deadline_us = 0;
+int64_t last_spoken_us = 0;
 
 bool BdaEqual(const uint8_t* left, const uint8_t* right) {
   return left != nullptr && right != nullptr &&
@@ -91,6 +114,272 @@ void BdaToStr(const uint8_t* bda, char* out, size_t out_size) {
            bda[2], bda[3], bda[4], bda[5]);
 }
 
+uint32_t MakeRandomPasskey() { return esp_random() % 1000000u; }
+
+void FillPinFromPasskey(uint32_t passkey, esp_bt_pin_code_t pin_code) {
+  passkey %= 1000000u;
+  for (int i = 5; i >= 0; --i) {
+    pin_code[i] = static_cast<uint8_t>('0' + (passkey % 10u));
+    passkey /= 10u;
+  }
+}
+
+void ClearSessionPasskey() {
+  portENTER_CRITICAL(&passkey_mux);
+  session_passkey_valid = false;
+  session_passkey = 0;
+  session_passkey_deadline_us = 0;
+  portEXIT_CRITICAL(&passkey_mux);
+}
+
+// Returns the session code, creating one if none is valid, and restarts its
+// hold window. Prints it, and speaks it when it is new. With `repeat`, a kept
+// code is spoken again unless it was spoken within kRepeatSpeechUs.
+uint32_t PreparePasskey(const char* reason, bool repeat) {
+  const int64_t now_us = esp_timer_get_time();
+  const uint32_t candidate = MakeRandomPasskey();
+  portENTER_CRITICAL(&passkey_mux);
+  const bool fresh =
+      !session_passkey_valid || now_us > session_passkey_deadline_us;
+  if (fresh) {
+    session_passkey = candidate;
+    session_passkey_valid = true;
+  }
+  session_passkey_deadline_us = now_us + kPasskeyHoldUs;
+  const bool speak =
+      fresh || (repeat && now_us - last_spoken_us > kRepeatSpeechUs);
+  if (speak) {
+    last_spoken_us = now_us;
+  }
+  const uint32_t passkey = session_passkey;
+  portEXIT_CRITICAL(&passkey_mux);
+
+  ESP_LOGI(kTag, "pairing code %06" PRIu32 " (%s, %s)", passkey, reason,
+           fresh ? "new" : "kept");
+  if (speak) {
+    AudioPromptAnnouncePasskey(passkey);
+  }
+  return passkey;
+}
+
+bool IsBonded(const uint8_t* bda) {
+  constexpr int kMaxBonds = 16;
+  int bond_num = esp_bt_gap_get_bond_device_num();
+  if (bond_num <= 0) {
+    return false;
+  }
+  if (bond_num > kMaxBonds) {
+    bond_num = kMaxBonds;
+  }
+  esp_bd_addr_t bond_list[kMaxBonds] = {};
+  if (esp_bt_gap_get_bond_device_list(&bond_num, bond_list) != ESP_OK) {
+    return false;
+  }
+  for (int i = 0; i < bond_num; ++i) {
+    if (BdaEqual(bond_list[i], bda)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---- Pairing watch ----
+// The controller raises HCI Connection Request when a peer taps this device.
+// Bluedroid does not pass that event to the GAP callback, and it raises
+// ESP_BT_GAP_PIN_REQ_EVT only after the peer's user has typed the code. So
+// the VHCI receive callback is wrapped to see the raw events. Packets are
+// forwarded unchanged.
+enum class LinkEventType : uint8_t {
+  kRequest,        // Connection Request, carries bda
+  kConnected,      // Connection Complete with success, carries bda and handle
+  kConnectFailed,  // Connection Complete with an error, carries bda
+  kKeyRequest,     // Link Key Request, carries bda
+  kEncrypted,      // Encryption Change, carries handle
+  kDisconnected,   // Disconnection Complete, carries handle
+};
+
+struct LinkEvent {
+  LinkEventType type;
+  esp_bd_addr_t bda;
+  uint16_t handle;
+};
+
+constexpr uint16_t kNoHandle = 0xFFFF;
+
+QueueHandle_t link_event_queue = nullptr;
+const esp_vhci_host_callback_t* host_vhci_cb = nullptr;
+
+// Announces the code for unknown peers at once. A bonded peer first gets
+// kBondedWaitTicks to authenticate with its stored link key. If it does not,
+// it has deleted the pairing and its user is looking at a PIN dialog. That
+// holds both for phones, which keep the link pending meanwhile, and for PCs,
+// which bring the link up before they ask for the PIN.
+void PairingWatchTask(void* /*arg*/) {
+  LinkEvent event;
+  bool waiting = false;
+  esp_bd_addr_t waiting_bda = {};
+  uint16_t waiting_handle = kNoHandle;
+  TickType_t wait_start = 0;
+
+  while (true) {
+    TickType_t timeout = portMAX_DELAY;
+    if (waiting) {
+      const TickType_t elapsed = xTaskGetTickCount() - wait_start;
+      timeout = elapsed < kBondedWaitTicks ? kBondedWaitTicks - elapsed : 0;
+    }
+    if (xQueueReceive(link_event_queue, &event, timeout) != pdTRUE) {
+      if (waiting) {
+        waiting = false;
+        PreparePasskey("bonded peer deleted its pairing", true);
+      }
+      continue;
+    }
+
+    if (event.type == LinkEventType::kRequest) {
+      char bda_str[18] = {0};
+      BdaToStr(event.bda, bda_str, sizeof(bda_str));
+      const bool bonded = IsBonded(event.bda);
+      ESP_LOGI(kTag, "connection request from %s (%s)", bda_str,
+               bonded ? "bonded" : "not bonded");
+      if (bonded) {
+        memcpy(waiting_bda, event.bda, sizeof(waiting_bda));
+        waiting_handle = kNoHandle;
+        wait_start = xTaskGetTickCount();
+        waiting = true;
+      } else {
+        PreparePasskey("connection request", true);
+      }
+      continue;
+    }
+
+    if (!waiting) {
+      continue;
+    }
+    switch (event.type) {
+      case LinkEventType::kConnected:
+        if (BdaEqual(waiting_bda, event.bda)) {
+          waiting_handle = event.handle;
+          wait_start = xTaskGetTickCount();
+        }
+        break;
+      case LinkEventType::kConnectFailed:
+      case LinkEventType::kKeyRequest:
+        if (BdaEqual(waiting_bda, event.bda)) {
+          waiting = false;
+        }
+        break;
+      case LinkEventType::kEncrypted:
+      case LinkEventType::kDisconnected:
+        if (waiting_handle != kNoHandle && waiting_handle == event.handle) {
+          waiting = false;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// HCI carries addresses least significant byte first.
+void CopyHciBda(const uint8_t* hci_bda, esp_bd_addr_t out) {
+  for (int i = 0; i < 6; ++i) {
+    out[i] = hci_bda[5 - i];
+  }
+}
+
+uint16_t ReadHciHandle(const uint8_t* data) {
+  return static_cast<uint16_t>((data[0] | (data[1] << 8)) & 0x0FFF);
+}
+
+// Fills `event` from an H4 packet. Returns false for packets of no interest.
+bool ParseLinkEvent(const uint8_t* data, uint16_t len, LinkEvent* event) {
+  constexpr uint8_t kH4Event = 0x04;
+  constexpr uint8_t kLinkTypeAcl = 0x01;
+  // H4 event packet: 0x04, event code, parameter length, parameters.
+  if (data == nullptr || len < 3 || data[0] != kH4Event) {
+    return false;
+  }
+  const uint8_t* param = data + 3;
+  const int param_len = len - 3;
+  event->handle = kNoHandle;
+  switch (data[1]) {
+    case 0x03:  // Connection Complete: status, handle, bda, link type, ...
+      if (param_len < 10 || param[9] != kLinkTypeAcl) {
+        return false;
+      }
+      event->type = param[0] == 0 ? LinkEventType::kConnected
+                                  : LinkEventType::kConnectFailed;
+      event->handle = ReadHciHandle(param + 1);
+      CopyHciBda(param + 3, event->bda);
+      return true;
+    case 0x04:  // Connection Request: bda, class of device, link type
+      if (param_len < 10 || param[9] != kLinkTypeAcl) {
+        return false;
+      }
+      event->type = LinkEventType::kRequest;
+      CopyHciBda(param, event->bda);
+      return true;
+    case 0x05:  // Disconnection Complete: status, handle, reason
+      if (param_len < 4 || param[0] != 0) {
+        return false;
+      }
+      event->type = LinkEventType::kDisconnected;
+      event->handle = ReadHciHandle(param + 1);
+      return true;
+    case 0x08:  // Encryption Change: status, handle, enabled
+      if (param_len < 4 || param[0] != 0 || param[3] == 0) {
+        return false;
+      }
+      event->type = LinkEventType::kEncrypted;
+      event->handle = ReadHciHandle(param + 1);
+      return true;
+    case 0x17:  // Link Key Request: bda
+      if (param_len < 6) {
+        return false;
+      }
+      event->type = LinkEventType::kKeyRequest;
+      CopyHciBda(param, event->bda);
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Runs on the controller task: copy, queue without blocking, forward.
+int WatchVhciRecv(uint8_t* data, uint16_t len) {
+  LinkEvent event = {};
+  if (ParseLinkEvent(data, len, &event)) {
+    xQueueSend(link_event_queue, &event, 0);
+  }
+  return host_vhci_cb->notify_host_recv(data, len);
+}
+
+void WatchVhciSendAvailable() { host_vhci_cb->notify_host_send_available(); }
+
+const esp_vhci_host_callback_t kWatchVhciCb = {
+    .notify_host_send_available = WatchVhciSendAvailable,
+    .notify_host_recv = WatchVhciRecv,
+};
+
+// Must run before Bluedroid registers its VHCI callback.
+void StartPairingWatch() {
+  if (link_event_queue != nullptr) {
+    return;
+  }
+  QueueHandle_t queue = xQueueCreate(16, sizeof(LinkEvent));
+  if (queue == nullptr) {
+    ESP_LOGE(kTag, "pairing watch queue create failed");
+    return;
+  }
+  link_event_queue = queue;
+  if (xTaskCreate(PairingWatchTask, "pair_watch", 3072, nullptr, 5, nullptr) !=
+      pdPASS) {
+    ESP_LOGE(kTag, "pairing watch task create failed");
+    link_event_queue = nullptr;
+    vQueueDelete(queue);
+  }
+}
+
 // Handles GAP discovery, pairing, and ACL connection events.
 void GapCb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param) {
   char bda_str[18] = {0};
@@ -121,27 +410,49 @@ void GapCb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param) {
     case ESP_BT_GAP_AUTH_CMPL_EVT:
       if (param->auth_cmpl.stat == ESP_BT_STATUS_SUCCESS) {
         ESP_LOGI(kTag, "pairing success: %s", param->auth_cmpl.device_name);
+        ClearSessionPasskey();
       } else {
         ESP_LOGE(kTag, "pairing failed, status=%d", param->auth_cmpl.stat);
       }
       break;
     case ESP_BT_GAP_PIN_REQ_EVT: {
-      esp_bt_pin_code_t pin_code = {'1', '2', '3', '4'};
-      ESP_LOGI(kTag, "legacy PIN request, reply 1234");
-      esp_bt_gap_pin_reply(param->pin_req.bda, true, 4, pin_code);
+      // Normally the code already exists from the connection request, so this
+      // only reuses it. A new code here means the watch missed the request.
+      ESP_LOGI(kTag, "PIN request arrived, min_16_digit=%d",
+               param->pin_req.min_16_digit ? 1 : 0);
+      const uint32_t passkey = PreparePasskey("PIN request", false);
+      if (param->pin_req.min_16_digit) {
+        ESP_LOGE(kTag, "peer requires a 16-digit PIN, reject");
+        esp_bt_pin_code_t unused_pin = {};
+        esp_bt_gap_pin_reply(param->pin_req.bda, false, 0, unused_pin);
+        break;
+      }
+      esp_bt_pin_code_t pin_code = {};
+      FillPinFromPasskey(passkey, pin_code);
+      const esp_err_t reply_err =
+          esp_bt_gap_pin_reply(param->pin_req.bda, true, 6, pin_code);
+      if (reply_err != ESP_OK) {
+        ESP_LOGE(kTag, "pairing code reply failed: %s",
+                 esp_err_to_name(reply_err));
+      }
       break;
     }
     case ESP_BT_GAP_CFM_REQ_EVT:
-      ESP_LOGI(kTag, "SSP confirm request, numeric=%06" PRIu32,
+      // Do not auto-confirm. A confirm dialog is not a phone PIN entry box,
+      // and accepting it would let pairing finish without the user typing.
+      ESP_LOGI(kTag, "pairing confirm request, code %06" PRIu32,
                param->cfm_req.num_val);
-      esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
+      AudioPromptAnnouncePasskey(param->cfm_req.num_val);
       break;
     case ESP_BT_GAP_KEY_NOTIF_EVT:
-      ESP_LOGI(kTag, "SSP passkey notify: %06" PRIu32,
-               param->key_notif.passkey);
+      // If SSP ever raises a passkey notification, print and announce the
+      // stack-generated code. The phone has to type it; this event has no
+      // confirm reply.
+      ESP_LOGI(kTag, "pairing code %06" PRIu32, param->key_notif.passkey);
+      AudioPromptAnnouncePasskey(param->key_notif.passkey);
       break;
     case ESP_BT_GAP_KEY_REQ_EVT:
-      ESP_LOGW(kTag, "SSP passkey requested by peer");
+      ESP_LOGW(kTag, "SSP passkey requested by peer, reject");
       break;
     case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
       BdaToStr(param->acl_conn_cmpl_stat.bda, bda_str, sizeof(bda_str));
@@ -163,12 +474,26 @@ void GapCb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param) {
       ESP_LOGI(kTag, "mode change: %d", param->mode_chg.mode);
       break;
     default:
-      ESP_LOGD(kTag, "GAP event %d", event);
+      ESP_LOGI(kTag, "GAP event %d", event);
       break;
   }
 }
 
 }  // namespace
+
+// Linked in place of esp_vhci_host_register_callback() by the --wrap option
+// in main/CMakeLists.txt. Puts the watch between controller and Bluedroid.
+extern "C" esp_err_t __real_esp_vhci_host_register_callback(
+    const esp_vhci_host_callback_t* callback);
+extern "C" esp_err_t __wrap_esp_vhci_host_register_callback(
+    const esp_vhci_host_callback_t* callback) {
+  if (callback == nullptr || link_event_queue == nullptr) {
+    return __real_esp_vhci_host_register_callback(callback);
+  }
+  host_vhci_cb = callback;
+  ESP_LOGI(kTag, "pairing watch active");
+  return __real_esp_vhci_host_register_callback(&kWatchVhciCb);
+}
 
 esp_err_t BtGapInit(void) {
   if (stack_ready) {
@@ -204,7 +529,17 @@ esp_err_t BtGapInit(void) {
     return err;
   }
 
+  // Keep SSP off. With SSP on, this phone is treated as DisplayYesNo and
+  // pairing becomes Just Works. Bluedroid then auto-confirms inside
+  // btc_dm_sp_cfm_req_evt() and never calls the GAP callback, so no passkey
+  // is printed or announced and the phone does not ask the user to type one.
+  // Legacy pairing raises ESP_BT_GAP_PIN_REQ_EVT and the phone must enter
+  // the PIN. Secure Connections stay off because this ESP32 controller does
+  // not support the SC host feature.
   esp_bluedroid_config_t bluedroid_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
+  bluedroid_cfg.ssp_en = false;
+  bluedroid_cfg.sc_en = false;
+  StartPairingWatch();
   err = esp_bluedroid_init_with_cfg(&bluedroid_cfg);
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "bluedroid init failed: %s", esp_err_to_name(err));
@@ -227,11 +562,17 @@ esp_err_t BtGapInit(void) {
     return err;
   }
 
-  esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_IO;
-  esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &iocap, sizeof(iocap));
-
-  esp_bt_pin_code_t pin_code = {'1', '2', '3', '4'};
-  esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_FIXED, 4, pin_code);
+  // Variable PIN: the stack asks the application on ESP_BT_GAP_PIN_REQ_EVT.
+  // The reply uses the code prepared at the connection request. IO capability
+  // is left unchanged; SSP is off, so this pairing does not use the SSP
+  // IO-capability path.
+  esp_bt_pin_code_t unused_pin = {};
+  err = esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_VARIABLE, 0, unused_pin);
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "set variable PIN failed: %s", esp_err_to_name(err));
+    return err;
+  }
+  ESP_LOGI(kTag, "legacy PIN pairing enabled, SSP disabled");
 
   // Stay hidden until AVRCP and A2DP are initialized.
   err = BtGapSetDiscoverable(false);
@@ -256,6 +597,7 @@ esp_err_t BtGapDeinit(void) {
   BtGapSetDiscoverable(false);
   esp_bluedroid_disable();
   esp_bluedroid_deinit();
+  ClearSessionPasskey();
   esp_bt_controller_disable();
   esp_bt_controller_deinit();
   stack_ready = false;

@@ -4,6 +4,7 @@
 #include "audio_codec.h"
 #include "audio_codec_type.h"
 #include "audio_playback.h"
+#include "audio_prompt.h"
 #include "board.h"
 #include "bt_sink.h"
 
@@ -21,6 +22,11 @@ extern "C" void app_main(void) {
   esp_err_t err = twin_a2dp_sink::AudioPlaybackStart(board.GetAudioCodec());
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "AudioPlaybackStart failed: %s", esp_err_to_name(err));
+  }
+
+  err = twin_a2dp_sink::AudioPromptStart(board.GetAudioCodec());
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "AudioPromptStart failed: %s", esp_err_to_name(err));
   }
 
   err = twin_a2dp_sink::BtSinkInit();

@@ -11,6 +11,7 @@
 #include <esp_log.h>
 
 #include "audio_playback.h"
+#include "audio_prompt.h"
 #include "bt_avrcp.h"
 #include "bt_gap.h"
 
@@ -37,6 +38,7 @@ namespace {
 
 struct A2dpPeer {
   bool used = false;
+  bool linked = false;
   bool streaming = false;
   bool format_valid = false;
   uint32_t sample_rate = 44100;
@@ -304,7 +306,9 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
           break;
         }
         if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+          peer->linked = true;
           RefreshConnectedFlag();
+          AudioPromptPlayConnected();
           if (active_hdl == ESP_A2D_INVALID_CONN_HDL) {
             ConfirmOutput(peer);
           } else if (peer->format_valid && peer->conn_hdl == active_hdl) {
@@ -320,11 +324,15 @@ void A2dpCb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t* param) {
         const esp_a2d_conn_hdl_t left_hdl =
             peer != nullptr ? peer->conn_hdl : param->conn_stat.conn_hdl;
         const bool rendered_left = left_hdl == active_hdl;
+        const bool was_linked = peer != nullptr && peer->linked;
         // A2DP may drop before AVRCP, and the later AVRCP callback can
         // report handle 0. Forget this handle while it is still known.
         BtAvrcpClearPeer(left_hdl);
         ClearPeer(peer);
         RefreshConnectedFlag();
+        if (was_linked) {
+          AudioPromptPlayDisconnected();
+        }
         if (!connected) {
           ClearOutput();
         } else if (rendered_left) {

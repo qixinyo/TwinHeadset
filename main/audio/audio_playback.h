@@ -29,6 +29,16 @@ esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len);
 // Drops buffered PCM after the stream stops or disconnects.
 void AudioPlaybackFlush();
 
+// Pauses A2DP writes so a local prompt can use the codec.
+void AudioPlaybackBeginPrompt();
+
+// Resumes A2DP writes after a local prompt finishes.
+void AudioPlaybackEndPrompt();
+
+// Writes codec PCM that is already in the output sample rate and channel
+// count. Used by the prompt player while A2DP output is paused.
+esp_err_t AudioPlaybackWriteOutput(const int16_t* data, int samples);
+
 }  // namespace twin_a2dp_sink
 
 #endif  // TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_PLAYBACK_H_

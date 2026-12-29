@@ -42,6 +42,7 @@ sdkconfig.old
 managed_components/
 .espressif/
 .cache/
+dependencies.lock
 
 # CMake generated files
 CMakeCache.txt

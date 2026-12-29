@@ -35,8 +35,10 @@ AudioCodec* codec = nullptr;
 RingbufHandle_t ring_buffer = nullptr;
 RingbufHandle_t hold_buffer = nullptr;
 SemaphoreHandle_t playback_mutex = nullptr;
+SemaphoreHandle_t output_mutex = nullptr;
 TaskHandle_t playback_task = nullptr;
 std::atomic<bool> running{false};
+std::atomic<bool> prompt_hold{false};
 std::atomic<bool> flush_requested{false};
 std::atomic<bool> switch_pending{false};
 std::atomic<int> stream_sample_rate{44100};
@@ -288,7 +290,19 @@ void WriteConverted(const uint8_t* data, int bytes) {
       ESP_LOGE(kTag, "enable output failed: %s", esp_err_to_name(err));
       return;
     }
+    if (output_mutex != nullptr) {
+      xSemaphoreTake(output_mutex, portMAX_DELAY);
+    }
+    if (prompt_hold.load()) {
+      if (output_mutex != nullptr) {
+        xSemaphoreGive(output_mutex);
+      }
+      return;
+    }
     err = codec->Write(output_buffer, produced);
+    if (output_mutex != nullptr) {
+      xSemaphoreGive(output_mutex);
+    }
     if (err != ESP_OK) {
       ESP_LOGE(kTag, "codec write failed: %s", esp_err_to_name(err));
       return;
@@ -379,6 +393,10 @@ void HandlePlaybackBoundary() {
 
 void PlaybackTask(void* /*arg*/) {
   while (running.load()) {
+    if (prompt_hold.load()) {
+      vTaskDelay(pdMS_TO_TICKS(kReceiveTimeoutMs));
+      continue;
+    }
     HandlePlaybackBoundary();
     const uint32_t generation = format_generation.load();
     if (generation != seen_format_generation) {
@@ -392,6 +410,10 @@ void PlaybackTask(void* /*arg*/) {
         xRingbufferReceiveUpTo(ring_buffer, &item_size,
                                pdMS_TO_TICKS(kReceiveTimeoutMs), kReceiveBytes);
     if (item == nullptr || item_size == 0) {
+      continue;
+    }
+    if (prompt_hold.load()) {
+      vRingbufferReturnItem(ring_buffer, item);
       continue;
     }
     ConvertReceived(ring_buffer, item, item_size);
@@ -417,8 +439,9 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
   ring_buffer = xRingbufferCreate(kRingBufferBytes, RINGBUF_TYPE_BYTEBUF);
   hold_buffer = xRingbufferCreate(kRingBufferBytes, RINGBUF_TYPE_BYTEBUF);
   playback_mutex = xSemaphoreCreateMutex();
+  output_mutex = xSemaphoreCreateMutex();
   if (ring_buffer == nullptr || hold_buffer == nullptr ||
-      playback_mutex == nullptr) {
+      playback_mutex == nullptr || output_mutex == nullptr) {
     ESP_LOGE(kTag, "playback buffer create failed");
     if (ring_buffer != nullptr) {
       vRingbufferDelete(ring_buffer);
@@ -431,6 +454,10 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
     if (playback_mutex != nullptr) {
       vSemaphoreDelete(playback_mutex);
       playback_mutex = nullptr;
+    }
+    if (output_mutex != nullptr) {
+      vSemaphoreDelete(output_mutex);
+      output_mutex = nullptr;
     }
     codec = nullptr;
     return ESP_ERR_NO_MEM;
@@ -450,6 +477,8 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
     hold_buffer = nullptr;
     vSemaphoreDelete(playback_mutex);
     playback_mutex = nullptr;
+    vSemaphoreDelete(output_mutex);
+    output_mutex = nullptr;
     codec = nullptr;
     return ESP_ERR_NO_MEM;
   }
@@ -480,6 +509,11 @@ void AudioPlaybackStop() {
     vSemaphoreDelete(playback_mutex);
     playback_mutex = nullptr;
   }
+  if (output_mutex != nullptr) {
+    vSemaphoreDelete(output_mutex);
+    output_mutex = nullptr;
+  }
+  prompt_hold.store(false);
   switch_pending.store(false);
   codec = nullptr;
   ResetStreamState();
@@ -545,5 +579,35 @@ esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len) {
 }
 
 void AudioPlaybackFlush() { flush_requested.store(true); }
+
+void AudioPlaybackBeginPrompt() {
+  prompt_hold.store(true);
+  if (output_mutex != nullptr) {
+    xSemaphoreTake(output_mutex, portMAX_DELAY);
+    xSemaphoreGive(output_mutex);
+  }
+}
+
+void AudioPlaybackEndPrompt() { prompt_hold.store(false); }
+
+esp_err_t AudioPlaybackWriteOutput(const int16_t* data, int samples) {
+  if (!running.load() || codec == nullptr) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (data == nullptr || samples <= 0) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  if (output_mutex != nullptr) {
+    xSemaphoreTake(output_mutex, portMAX_DELAY);
+  }
+  esp_err_t err = EnsureOutputEnabled();
+  if (err == ESP_OK) {
+    err = codec->Write(data, samples);
+  }
+  if (output_mutex != nullptr) {
+    xSemaphoreGive(output_mutex);
+  }
+  return err;
+}
 
 }  // namespace twin_a2dp_sink
