@@ -27,6 +27,8 @@ constexpr int kTaskPriority = 12;
 // Written chunks between two progress logs, about 8 s at 48 kHz.
 constexpr uint32_t kProgressLogChunks = 1800;
 constexpr int kReceiveTimeoutMs = 20;
+// Shortest time between two "ring buffer full" logs.
+constexpr TickType_t kDropLogTicks = pdMS_TO_TICKS(1000);
 constexpr int kMaxOutputSamples = 8192;
 constexpr int kMaxCarryBytes = 4;
 constexpr int kMaxInputSamples = (kReceiveBytes + kMaxCarryBytes) / 2;
@@ -46,6 +48,12 @@ std::atomic<int> stream_channels{2};
 std::atomic<int> pending_sample_rate{44100};
 std::atomic<int> pending_channels{2};
 std::atomic<uint32_t> format_generation{0};
+// Stream packets discarded on purpose while a prompt plays.
+std::atomic<uint32_t> prompt_skipped_packets{0};
+// Packets lost to a full buffer since the last log. Used only by the task
+// that calls AudioPlaybackPushPcm().
+uint32_t dropped_packets = 0;
+TickType_t last_drop_log = 0;
 bool warned_unsupported = false;
 uint32_t convert_chunks = 0;
 
@@ -561,6 +569,12 @@ esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len) {
   if (data == nullptr || len == 0) {
     return ESP_ERR_INVALID_ARG;
   }
+  // The stream is not played during a prompt. Discard it here instead of
+  // letting the buffer fill up and reporting every packet as an overflow.
+  if (prompt_hold.load()) {
+    prompt_skipped_packets.fetch_add(1);
+    return ESP_OK;
+  }
   if (playback_mutex != nullptr) {
     xSemaphoreTake(playback_mutex, portMAX_DELAY);
   }
@@ -572,7 +586,14 @@ esp_err_t AudioPlaybackPushPcm(const uint8_t* data, uint32_t len) {
     xSemaphoreGive(playback_mutex);
   }
   if (sent != pdTRUE) {
-    ESP_LOGW(kTag, "ring buffer full, drop %" PRIu32 " bytes", len);
+    ++dropped_packets;
+    const TickType_t now = xTaskGetTickCount();
+    if (now - last_drop_log >= kDropLogTicks) {
+      ESP_LOGW(kTag, "ring buffer full, dropped %" PRIu32
+               " packets since last report", dropped_packets);
+      dropped_packets = 0;
+      last_drop_log = now;
+    }
     return ESP_ERR_NO_MEM;
   }
   return ESP_OK;
@@ -588,7 +609,13 @@ void AudioPlaybackBeginPrompt() {
   }
 }
 
-void AudioPlaybackEndPrompt() { prompt_hold.store(false); }
+void AudioPlaybackEndPrompt() {
+  prompt_hold.store(false);
+  const uint32_t skipped = prompt_skipped_packets.exchange(0);
+  if (skipped > 0) {
+    ESP_LOGI(kTag, "prompt done, skipped %" PRIu32 " stream packets", skipped);
+  }
+}
 
 esp_err_t AudioPlaybackWriteOutput(const int16_t* data, int samples) {
   if (!running.load() || codec == nullptr) {
