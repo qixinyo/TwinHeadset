@@ -33,6 +33,19 @@ void BtAvrcpClearPeer(uint16_t conn_hdl);
 // of any other peer is only remembered until that peer is selected. Handle 0
 // means no selection, and then every peer may set the volume.
 void BtAvrcpSetOutputPeer(uint16_t conn_hdl);
+
+// The *Active functions act on the peer selected by BtAvrcpSetOutputPeer(), or
+// on the first connected peer when none is selected. They may be called from
+// any task. Without such a peer the playback ones return ESP_ERR_NOT_FOUND.
+
+// Pauses the peer if it is playing, otherwise starts playback.
+esp_err_t BtAvrcpTogglePlayPauseActive(void);
+esp_err_t BtAvrcpNextActive(void);
+esp_err_t BtAvrcpPrevActive(void);
+// Changes the speaker volume by `delta` on the codec scale 0..100, and the
+// volume of the peer with it. Without a peer only the speaker changes.
+esp_err_t BtAvrcpAdjustVolumeActive(int delta);
+
 esp_err_t BtAvrcpNext(void);
 esp_err_t BtAvrcpPrev(void);
 esp_err_t BtAvrcpVolumeUp(void);

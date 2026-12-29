@@ -16,6 +16,7 @@ set(SOURCES
     "bt_sink/bt_gap.cc"
     "bt_sink/bt_a2dp_sink.cc"
     "bt_sink/bt_avrcp.cc"
+    "bt_sink/bt_control.cc"
 )
 
 set(INCLUDE_DIRS
@@ -67,6 +68,7 @@ idf_component_register(
         assets/8.ogg
         assets/9.ogg
     PRIV_REQUIRES
+        esp_adc
         esp_driver_gpio
         esp_driver_i2c
         esp_driver_i2s

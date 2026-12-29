@@ -1,12 +1,13 @@
 #include <esp_err.h>
 #include <esp_log.h>
 
-#include "audio_codec.h"
-#include "audio_codec_type.h"
-#include "audio_playback.h"
-#include "audio_prompt.h"
-#include "board.h"
-#include "bt_sink.h"
+#include "audio/audio_codec.h"
+#include "audio/audio_codec_type.h"
+#include "audio/audio_playback.h"
+#include "audio/audio_prompt.h"
+#include "boards/board.h"
+#include "bt_sink/bt_control.h"
+#include "bt_sink/bt_sink.h"
 
 namespace {
 constexpr char kTag[] = "main";
@@ -33,4 +34,6 @@ extern "C" void app_main(void) {
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "BtSinkInit failed: %s", esp_err_to_name(err));
   }
+
+  twin_a2dp_sink::BtControlInit(board);
 }

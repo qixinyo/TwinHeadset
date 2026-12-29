@@ -1,11 +1,11 @@
-#ifndef TWIN_A2DP_SINK_MAIN_BOARD_ESP32_LYRAT_MINI_ESP32_LYRAT_MINI_CONFIG_H_
-#define TWIN_A2DP_SINK_MAIN_BOARD_ESP32_LYRAT_MINI_ESP32_LYRAT_MINI_CONFIG_H_
+#ifndef TWIN_A2DP_SINK_MAIN_BOARDS_ESP32_LYRAT_MINI_ESP32_LYRAT_MINI_CONFIG_H_
+#define TWIN_A2DP_SINK_MAIN_BOARDS_ESP32_LYRAT_MINI_ESP32_LYRAT_MINI_CONFIG_H_
 
 #include <cstdint>
 
 #include <driver/gpio.h>
 
-#include "audio_codec_type.h"
+#include "audio/audio_codec_type.h"
 
 namespace twin_a2dp_sink {
 
@@ -40,6 +40,16 @@ inline constexpr gpio_num_t kAudioAdcI2sGpioDin =
 
 // Function keys Rec/Mode/Play/Set/Vol-/Vol+ share SENSOR_VN as an ADC ladder.
 inline constexpr gpio_num_t kButtonAdcGpio = GPIO_NUM_39;
+// Upper voltage limit of each key in mV, halfway between neighbouring keys.
+// Nominal levels from the V1.2 schematic: Vol+ 380, Vol- 820, Set 1180,
+// Play 1570, Mode 1980, Rec 2410, no key about 3300. The ADC saturates below
+// 3300, so anything above the Rec limit means no key.
+inline constexpr int kButtonVolUpMaxMv = 600;
+inline constexpr int kButtonVolDownMaxMv = 1000;
+inline constexpr int kButtonSetMaxMv = 1375;
+inline constexpr int kButtonPlayMaxMv = 1775;
+inline constexpr int kButtonModeMaxMv = 2195;
+inline constexpr int kButtonRecMaxMv = 2700;
 inline constexpr gpio_num_t kButtonBootGpio =
     GPIO_NUM_0;  // IO0_KEY, also I2S MCLK
 inline constexpr gpio_num_t kButtonIo2Gpio =
@@ -61,4 +71,4 @@ inline constexpr gpio_num_t kSdData3Gpio = GPIO_NUM_NC;
 
 }  // namespace twin_a2dp_sink
 
-#endif  // TWIN_A2DP_SINK_MAIN_BOARD_ESP32_LYRAT_MINI_ESP32_LYRAT_MINI_CONFIG_H_
+#endif  // TWIN_A2DP_SINK_MAIN_BOARDS_ESP32_LYRAT_MINI_ESP32_LYRAT_MINI_CONFIG_H_

@@ -1,17 +1,68 @@
-#include "esp32_lyrat_mini.h"
+#include "boards/esp32-lyrat-mini/esp32_lyrat_mini.h"
 
+#include <cstdint>
+
+#include <esp_adc/adc_cali.h>
+#include <esp_adc/adc_cali_scheme.h>
+#include <esp_adc/adc_oneshot.h>
 #include <esp_err.h>
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
-#include "audio_codec.h"
-#include "audio_codec_type.h"
-#include "board.h"
-#include "board_audio_config.h"
-#include "esp32_lyrat_mini_config.h"
+#include "audio/audio_codec.h"
+#include "audio/audio_codec_type.h"
+#include "boards/board.h"
+#include "boards/board_audio_config.h"
+#include "boards/esp32-lyrat-mini/esp32_lyrat_mini_config.h"
 
 namespace twin_a2dp_sink {
 
 constexpr char kTag[] = "LyraTMini";
+
+constexpr int kButtonTaskStackBytes = 4096;
+// Below the audio and Bluetooth tasks.
+constexpr int kButtonTaskPriority = 4;
+constexpr int kButtonScanPeriodMs = 20;
+// Equal samples in a row before a level counts, which also skips the levels
+// the ladder passes through while a key is going down or up.
+constexpr int kButtonDebounceSamples = 3;
+// A held volume key repeats after the delay, then once per interval.
+constexpr int kButtonRepeatDelayMs = 500;
+constexpr int kButtonRepeatIntervalMs = 260;
+// Used only by chips without ADC calibration data in eFuse.
+constexpr uint32_t kButtonDefaultVrefMv = 1100;
+
+namespace {
+
+struct ButtonLevel {
+  int max_mv;
+  BoardButtonId id;
+  const char* name;
+  bool repeats;
+};
+
+// Sorted by voltage.
+constexpr ButtonLevel kButtonLevels[] = {
+    {kButtonVolUpMaxMv, BoardButtonId::kVolUp, "Vol+", true},
+    {kButtonVolDownMaxMv, BoardButtonId::kVolDown, "Vol-", true},
+    {kButtonSetMaxMv, BoardButtonId::kSet, "Set", false},
+    {kButtonPlayMaxMv, BoardButtonId::kPlay, "Play", false},
+    {kButtonModeMaxMv, BoardButtonId::kMode, "Mode", false},
+    {kButtonRecMaxMv, BoardButtonId::kRec, "Rec", false},
+};
+
+// Returns the key pressed at `mv`, or nullptr when no key is pressed.
+const ButtonLevel* FindButtonLevel(int mv) {
+  for (const ButtonLevel& level : kButtonLevels) {
+    if (mv < level.max_mv) {
+      return &level;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
 
 const char* Esp32LyratMiniBoard::GetName() const { return kBoardName; }
 
@@ -80,7 +131,6 @@ AudioCodec* Esp32LyratMiniBoard::GetAudioCodec() {
 void Esp32LyratMiniBoard::Initialize() {
   Board::Initialize();
   RegisterCodec();
-  RegisterButtonCallbacks();
   ESP_LOGI(kTag,
            "pins: I2C sda=%d scl=%d, I2S mclk=%d bclk=%d ws=%d dout=%d din=%d, "
            "PA=%d, ADC keys=%d, LED blue=%d green=%d",
@@ -88,10 +138,6 @@ void Esp32LyratMiniBoard::Initialize() {
            kAudioI2sGpioBclk, kAudioI2sGpioWs, kAudioI2sGpioDout,
            kAudioI2sGpioDin, kAudioCodecPaPin, kButtonAdcGpio, kLedBlueGpio,
            kLedGreenGpio);
-}
-
-void Esp32LyratMiniBoard::OnButtonPlaceholder(BoardButtonId id) {
-  ESP_LOGI(kTag, "button placeholder: id=%d", static_cast<int>(id));
 }
 
 void Esp32LyratMiniBoard::RegisterCodec() {
@@ -107,28 +153,109 @@ void Esp32LyratMiniBoard::RegisterCodec() {
   ESP_LOGI(kTag, "registered codec type=%s", AudioCodecTypeName(codec->Type()));
 }
 
-void Esp32LyratMiniBoard::RegisterButtonCallbacks() {
-  // Hardware scan is deferred. The six function keys share GPIO39.
-  button_callbacks_[static_cast<int>(BoardButtonId::kRec)] =
-      OnButtonPlaceholder;
-  button_callbacks_[static_cast<int>(BoardButtonId::kMode)] =
-      OnButtonPlaceholder;
-  button_callbacks_[static_cast<int>(BoardButtonId::kPlay)] =
-      OnButtonPlaceholder;
-  button_callbacks_[static_cast<int>(BoardButtonId::kSet)] =
-      OnButtonPlaceholder;
-  button_callbacks_[static_cast<int>(BoardButtonId::kVolDown)] =
-      OnButtonPlaceholder;
-  button_callbacks_[static_cast<int>(BoardButtonId::kVolUp)] =
-      OnButtonPlaceholder;
-  button_callbacks_[static_cast<int>(BoardButtonId::kBoot)] =
-      OnButtonPlaceholder;
-  button_callbacks_[static_cast<int>(BoardButtonId::kIo2)] =
-      OnButtonPlaceholder;
-  ESP_LOGI(kTag,
-           "button callback placeholders registered on ADC GPIO%d, Boot "
-           "GPIO%d, IO2 GPIO%d",
-           kButtonAdcGpio, kButtonBootGpio, kButtonIo2Gpio);
+void Esp32LyratMiniBoard::StartButtons() {
+  if (buttons_started_) {
+    return;
+  }
+  const esp_err_t err = InitButtonAdc();
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "button ADC init failed: %s", esp_err_to_name(err));
+    return;
+  }
+  if (xTaskCreate(ButtonTask, "buttons", kButtonTaskStackBytes, this,
+                  kButtonTaskPriority, nullptr) != pdPASS) {
+    ESP_LOGE(kTag, "button task create failed");
+    adc_cali_delete_scheme_line_fitting(button_cali_);
+    adc_oneshot_del_unit(button_adc_);
+    button_cali_ = nullptr;
+    button_adc_ = nullptr;
+    return;
+  }
+  buttons_started_ = true;
+  ESP_LOGI(kTag, "button scan started on GPIO%d", kButtonAdcGpio);
+}
+
+esp_err_t Esp32LyratMiniBoard::InitButtonAdc() {
+  adc_unit_t unit = ADC_UNIT_1;
+  esp_err_t err =
+      adc_oneshot_io_to_channel(kButtonAdcGpio, &unit, &button_channel_);
+  if (err != ESP_OK) {
+    return err;
+  }
+
+  adc_oneshot_unit_init_cfg_t unit_config = {};
+  unit_config.unit_id = unit;
+  err = adc_oneshot_new_unit(&unit_config, &button_adc_);
+  if (err != ESP_OK) {
+    return err;
+  }
+
+  adc_oneshot_chan_cfg_t channel_config = {};
+  channel_config.atten = ADC_ATTEN_DB_12;
+  channel_config.bitwidth = ADC_BITWIDTH_DEFAULT;
+  err =
+      adc_oneshot_config_channel(button_adc_, button_channel_, &channel_config);
+  if (err == ESP_OK) {
+    adc_cali_line_fitting_config_t cali_config = {};
+    cali_config.unit_id = unit;
+    cali_config.atten = channel_config.atten;
+    cali_config.bitwidth = channel_config.bitwidth;
+    cali_config.default_vref = kButtonDefaultVrefMv;
+    err = adc_cali_create_scheme_line_fitting(&cali_config, &button_cali_);
+  }
+  if (err != ESP_OK) {
+    adc_oneshot_del_unit(button_adc_);
+    button_adc_ = nullptr;
+  }
+  return err;
+}
+
+void Esp32LyratMiniBoard::ButtonTask(void* arg) {
+  static_cast<Esp32LyratMiniBoard*>(arg)->ScanButtons();
+}
+
+void Esp32LyratMiniBoard::ScanButtons() {
+  const ButtonLevel* candidate = nullptr;
+  const ButtonLevel* pressed = nullptr;
+  int equal_samples = 0;
+  int repeat_ms = 0;
+  while (true) {
+    vTaskDelay(pdMS_TO_TICKS(kButtonScanPeriodMs));
+    int mv = 0;
+    if (adc_oneshot_get_calibrated_result(button_adc_, button_cali_,
+                                          button_channel_, &mv) != ESP_OK) {
+      continue;
+    }
+    const ButtonLevel* level = FindButtonLevel(mv);
+    if (level != candidate) {
+      candidate = level;
+      equal_samples = 0;
+    }
+    if (equal_samples < kButtonDebounceSamples) {
+      ++equal_samples;
+    }
+    if (equal_samples < kButtonDebounceSamples) {
+      continue;
+    }
+
+    if (candidate != pressed) {
+      pressed = candidate;
+      repeat_ms = kButtonRepeatDelayMs;
+      if (pressed != nullptr) {
+        ESP_LOGI(kTag, "key %s pressed, %d mV", pressed->name, mv);
+        NotifyButton(pressed->id);
+      }
+      continue;
+    }
+    if (pressed == nullptr || !pressed->repeats) {
+      continue;
+    }
+    repeat_ms -= kButtonScanPeriodMs;
+    if (repeat_ms <= 0) {
+      repeat_ms = kButtonRepeatIntervalMs;
+      NotifyButton(pressed->id);
+    }
+  }
 }
 
 // Creates the LyraT-Mini board. The caller owns the returned pointer.
