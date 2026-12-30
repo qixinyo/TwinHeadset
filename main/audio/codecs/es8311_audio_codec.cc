@@ -1,4 +1,4 @@
-#include "es8311_audio_codec.h"
+#include "audio/codecs/es8311_audio_codec.h"
 
 #include <cstdint>
 
@@ -12,8 +12,9 @@
 #include <esp_log.h>
 #include <mutex>
 
-#include "audio_codec.h"
-#include "audio_i2c_bus.h"
+#include "audio/codecs/audio_codec.h"
+#include "audio/codecs/audio_i2c_bus.h"
+#include "audio/codecs/i2s_rx_overflow.h"
 
 namespace twin_a2dp_sink {
 
@@ -33,7 +34,9 @@ Es8311AudioCodec::Es8311AudioCodec(const AudioCodecConfig& config)
 Es8311AudioCodec::~Es8311AudioCodec() { Release(); }
 
 esp_err_t Es8311AudioCodec::Initialize() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  std::lock_guard<std::mutex> read_lock(read_mutex_);
   if (initialized_) {
     return ESP_OK;
   }
@@ -63,7 +66,7 @@ esp_err_t Es8311AudioCodec::Initialize() {
 }
 
 esp_err_t Es8311AudioCodec::SetOutputVolume(int volume) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
   if (volume < 0) {
     volume = 0;
   } else if (volume > 100) {
@@ -81,7 +84,7 @@ esp_err_t Es8311AudioCodec::SetOutputVolume(int volume) {
 }
 
 esp_err_t Es8311AudioCodec::SetInputGain(float gain) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
   input_gain_ = gain;
   if (input_dev_ != nullptr && input_open_) {
     int ret = esp_codec_dev_set_in_gain(input_dev_, input_gain_);
@@ -94,7 +97,9 @@ esp_err_t Es8311AudioCodec::SetInputGain(float gain) {
 }
 
 esp_err_t Es8311AudioCodec::EnableOutput(bool enable) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  std::lock_guard<std::mutex> read_lock(read_mutex_);
   if (!initialized_) {
     return ESP_ERR_INVALID_STATE;
   }
@@ -116,7 +121,9 @@ esp_err_t Es8311AudioCodec::EnableOutput(bool enable) {
 }
 
 esp_err_t Es8311AudioCodec::EnableInput(bool enable) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
+  std::lock_guard<std::mutex> read_lock(read_mutex_);
   if (!initialized_) {
     return ESP_ERR_INVALID_STATE;
   }
@@ -136,7 +143,7 @@ esp_err_t Es8311AudioCodec::EnableInput(bool enable) {
 }
 
 esp_err_t Es8311AudioCodec::Write(const int16_t* data, int samples) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
   if (data == nullptr || samples <= 0) {
     return ESP_ERR_INVALID_ARG;
   }
@@ -153,7 +160,7 @@ esp_err_t Es8311AudioCodec::Write(const int16_t* data, int samples) {
 }
 
 esp_err_t Es8311AudioCodec::Read(int16_t* dest, int samples) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> read_lock(read_mutex_);
   if (dest == nullptr || samples <= 0) {
     return ESP_ERR_INVALID_ARG;
   }
@@ -214,6 +221,7 @@ esp_err_t Es8311AudioCodec::CreateDuplexChannels() {
     ESP_LOGE(kTag, "I2S TX enable failed: %s", esp_err_to_name(err));
     return err;
   }
+  I2sAttachRxOverflowCounter(rx_handle_, &input_overruns_);
   err = i2s_channel_enable(rx_handle_);
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "I2S RX enable failed: %s", esp_err_to_name(err));

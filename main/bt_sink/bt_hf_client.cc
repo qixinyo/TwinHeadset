@@ -267,6 +267,30 @@ void HandleConnectionState(const esp_hf_client_cb_param_t* param) {
            param->conn_stat.chld_feat);
 }
 
+// Forwards downlink audio. Runs in a Bluetooth task.
+void HandleScoAudioData(esp_hf_sync_conn_hdl_t /*sync_conn_hdl*/,
+                        esp_hf_audio_buff_t* audio_buf, bool is_bad_frame) {
+  if (audio_buf == nullptr) {
+    return;
+  }
+  const BtHfAudioDataCallback callback = g_audio_data_callback.load();
+  const bool has_data = audio_buf->data != nullptr && audio_buf->data_len > 0;
+  // A bad frame may be empty. The receiver still has to conceal it.
+  if (callback != nullptr && (has_data || is_bad_frame)) {
+    callback(audio_buf->data, audio_buf->data_len, is_bad_frame);
+  }
+  esp_hf_client_audio_buff_free(audio_buf);
+}
+
+void RegisterScoAudioReceiver() {
+  const esp_err_t err =
+      esp_hf_client_register_audio_data_callback(HandleScoAudioData);
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "register audio data callback failed: %s",
+             esp_err_to_name(err));
+  }
+}
+
 void HandleAudioState(const esp_hf_client_cb_param_t* param) {
   char bda[18] = {0};
   FormatBda(param->audio_stat.remote_bda, bda, sizeof(bda));
@@ -288,23 +312,7 @@ void HandleAudioState(const esp_hf_client_cb_param_t* param) {
              "audio connected peer=%s sync_handle=%u preferred_frame_size=%u",
              bda, static_cast<unsigned>(g_state.sync_handle),
              static_cast<unsigned>(g_state.preferred_frame_size));
-    const esp_err_t err = esp_hf_client_register_audio_data_callback(
-        [](esp_hf_sync_conn_hdl_t /*sync_conn_hdl*/,
-           esp_hf_audio_buff_t* audio_buf, bool is_bad_frame) {
-          if (audio_buf == nullptr) {
-            return;
-          }
-          BtHfAudioDataCallback callback = g_audio_data_callback.load();
-          if (callback != nullptr && audio_buf->data != nullptr &&
-              audio_buf->data_len > 0) {
-            callback(audio_buf->data, audio_buf->data_len, is_bad_frame);
-          }
-          esp_hf_client_audio_buff_free(audio_buf);
-        });
-    if (err != ESP_OK) {
-      ESP_LOGE(kTag, "register audio data callback failed: %s",
-               esp_err_to_name(err));
-    }
+    RegisterScoAudioReceiver();
     return;
   }
 
@@ -318,16 +326,7 @@ void HandleAudioState(const esp_hf_client_cb_param_t* param) {
       PublishStateLocked();
       ESP_LOGI(kTag, "mSBC wideband audio connected, frame_size=%u",
                static_cast<unsigned>(g_state.preferred_frame_size));
-      const esp_err_t err = esp_hf_client_register_audio_data_callback(
-          [](esp_hf_sync_conn_hdl_t, esp_hf_audio_buff_t* audio_buf,
-             bool is_bad_frame) {
-            if (audio_buf == nullptr) return;
-            BtHfAudioDataCallback callback = g_audio_data_callback.load();
-            if (callback && audio_buf->data && audio_buf->data_len > 0)
-              callback(audio_buf->data, audio_buf->data_len, is_bad_frame);
-            esp_hf_client_audio_buff_free(audio_buf);
-          });
-      if (err != ESP_OK) ESP_LOGE(kTag, "register mSBC callback failed: %s", esp_err_to_name(err));
+      RegisterScoAudioReceiver();
     } else {
       ESP_LOGW(kTag, "LC3 wideband SCO audio state is not supported");
     }

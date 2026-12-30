@@ -19,9 +19,11 @@ typedef enum {
   kHfCallStateActive,     // An active call is in progress.
 } BtHfCallState;
 
-// Receives SCO downlink data from the phone. With the external codec path and
-// narrowband CVSD this is 8 kHz mono 16-bit little-endian PCM. The data is only
-// valid during the callback; copy it before returning.
+// Receives SCO downlink data from the phone. With narrowband CVSD this is 8 kHz
+// mono 16-bit little-endian PCM, with mSBC it is one encoded frame. A bad frame
+// marks lost audio; its data is unreliable and may be null. The data is only
+// valid during the callback; copy it before returning. Runs in a Bluetooth
+// task, so it must not block.
 typedef void (*BtHfAudioDataCallback)(const uint8_t* data, uint16_t len,
                                       bool is_bad_frame);
 
@@ -60,8 +62,9 @@ int BtHfClientGetAudioSampleRate(void);
 
 // Registers the receiver of downlink SCO audio. `callback` may be null.
 void BtHfClientSetAudioDataCallback(BtHfAudioDataCallback callback);
-// Sends one uplink PCM frame over the SCO audio path. The data is copied into
-// a buffer owned by Bluedroid on success.
+// Sends one uplink frame over the SCO audio path: PCM for CVSD, an encoded
+// frame for mSBC. The data is copied into a buffer owned by Bluedroid on
+// success.
 esp_err_t BtHfClientSendAudio(const uint8_t* data, uint16_t len);
 
 #ifdef __cplusplus

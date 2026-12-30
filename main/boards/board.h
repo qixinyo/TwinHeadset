@@ -1,8 +1,8 @@
 #ifndef TWIN_A2DP_SINK_MAIN_BOARDS_BOARD_H_
 #define TWIN_A2DP_SINK_MAIN_BOARDS_BOARD_H_
 
-#include "audio/audio_codec.h"
-#include "audio/audio_codec_type.h"
+#include "audio/codecs/audio_codec.h"
+#include "audio/codecs/audio_codec_type.h"
 #include "boards/board_audio_config.h"
 #include "boards/twin_target.h"
 

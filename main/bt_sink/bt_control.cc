@@ -8,7 +8,7 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
-#include "audio/audio_codec.h"
+#include "audio/codecs/audio_codec.h"
 #include "boards/board.h"
 #include "bt_sink/bt_avrcp.h"
 #include "bt_sink/bt_hf_client.h"

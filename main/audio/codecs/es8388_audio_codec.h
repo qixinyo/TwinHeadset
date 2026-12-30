@@ -7,7 +7,7 @@
 #include <esp_err.h>
 #include <mutex>
 
-#include "audio_codec.h"
+#include "audio/codecs/audio_codec.h"
 
 namespace twin_a2dp_sink {
 
@@ -47,7 +47,12 @@ class Es8388AudioCodec : public AudioCodec {
   // Drives the board PA pin when it is wired.
   void SetPaEnabled(bool enable);
 
-  std::mutex mutex_;
+  // Lock order: control, write, read. Write() and Read() each take only their
+  // own lock, so blocking I2S transfers never wait for each other. Opening or
+  // closing a direction reconfigures the shared I2S port and takes them all.
+  std::mutex control_mutex_;
+  std::mutex write_mutex_;
+  std::mutex read_mutex_;
   i2s_chan_handle_t tx_handle_ = nullptr;
   i2s_chan_handle_t rx_handle_ = nullptr;
   const audio_codec_data_if_t* data_if_ = nullptr;

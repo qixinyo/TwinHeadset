@@ -1,5 +1,5 @@
-#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_CODEC_TYPE_H_
-#define TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_CODEC_TYPE_H_
+#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_CODEC_TYPE_H_
+#define TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_CODEC_TYPE_H_
 
 #ifdef __cplusplus
 namespace twin_a2dp_sink {
@@ -39,4 +39,4 @@ inline const char* AudioCodecTypeName(AudioCodecType type) {
 }  // namespace twin_a2dp_sink
 #endif
 
-#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_CODEC_TYPE_H_
+#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_CODEC_TYPE_H_

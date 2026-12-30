@@ -22,7 +22,7 @@
 #include <nvs.h>
 #include <nvs_flash.h>
 
-#include "audio_prompt.h"
+#include "audio/prompt/audio_prompt.h"
 
 namespace twin_a2dp_sink {
 

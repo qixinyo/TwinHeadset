@@ -5,7 +5,7 @@
 #include <esp_err.h>
 #include <esp_log.h>
 
-#include "audio/call_audio.h"
+#include "audio/call/call_audio.h"
 #include "bt_a2dp_sink.h"
 #include "bt_avrcp.h"
 #include "bt_gap.h"

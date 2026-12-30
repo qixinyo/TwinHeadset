@@ -1,8 +1,7 @@
-#include "audio_playback.h"
+#include "audio/playback/audio_playback.h"
 
 #include <atomic>
 #include <cinttypes>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,7 +13,10 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
-#include "audio_codec.h"
+#include "audio/codecs/audio_codec.h"
+#include "audio/io/audio_output.h"
+#include "audio/io/audio_task_core.h"
+#include "audio/processing/audio_resampler.h"
 
 namespace twin_a2dp_sink {
 namespace {
@@ -24,20 +26,24 @@ constexpr int kRingBufferBytes = 16 * 1024;
 constexpr int kReceiveBytes = 1024;
 constexpr int kTaskStackBytes = 8192;
 constexpr int kTaskPriority = 12;
-// Written chunks between two progress logs, about 8 s at 48 kHz.
+// Converted chunks between two progress logs, about 8 s at 48 kHz.
 constexpr uint32_t kProgressLogChunks = 1800;
 constexpr int kReceiveTimeoutMs = 20;
-// Shortest time between two "ring buffer full" logs.
+// Shortest time between two "ring buffer full" or underrun logs.
 constexpr TickType_t kDropLogTicks = pdMS_TO_TICKS(1000);
-constexpr int kMaxOutputSamples = 8192;
+constexpr TickType_t kUnderrunLogTicks = pdMS_TO_TICKS(2000);
 constexpr int kMaxCarryBytes = 4;
-constexpr int kMaxInputSamples = (kReceiveBytes + kMaxCarryBytes) / 2;
+// Input frames converted at once. The output buffer has room for 8 kHz to
+// 48 kHz stereo plus a margin for the resampler.
+constexpr int kConvertFrames = 256;
+constexpr int kMaxChannels = 2;
+constexpr int kMaxOutputSamples = 3200;
+constexpr int kPromptDrainMs = 200;
 
 AudioCodec* codec = nullptr;
 RingbufHandle_t ring_buffer = nullptr;
 RingbufHandle_t hold_buffer = nullptr;
 SemaphoreHandle_t playback_mutex = nullptr;
-SemaphoreHandle_t output_mutex = nullptr;
 TaskHandle_t playback_task = nullptr;
 std::atomic<bool> running{false};
 std::atomic<bool> prompt_hold{false};
@@ -55,144 +61,24 @@ std::atomic<uint32_t> prompt_skipped_packets{0};
 // that calls AudioPlaybackPushPcm().
 uint32_t dropped_packets = 0;
 TickType_t last_drop_log = 0;
-bool warned_unsupported = false;
+
+// The state below is used only by the playback task while it runs.
+AudioResampler resampler;
+bool warned_convert = false;
 uint32_t convert_chunks = 0;
-
-// Converts stream PCM into the sample rate and channel count expected by
-// the bound codec.
-class PcmConverter {
- public:
-  void Reset() {
-    phase_ = 0.0;
-    have_last_frame_ = false;
-    last_left_ = 0;
-    last_right_ = 0;
-  }
-
-  // Converts `frames` interleaved input frames into codec PCM.
-  // Returns the number of output samples written to `output`.
-  int Convert(const int16_t* input, int frames, int input_channels,
-              int input_rate, int output_channels, int output_rate,
-              int16_t* output, int output_capacity) {
-    if (input == nullptr || output == nullptr || frames <= 0 ||
-        input_channels <= 0 || output_channels <= 0 || input_rate <= 0 ||
-        output_rate <= 0) {
-      return 0;
-    }
-
-    int produced = 0;
-    if (input_rate == output_rate) {
-      for (int i = 0; i < frames; ++i) {
-        if (produced + output_channels > output_capacity) {
-          break;
-        }
-        WriteFrame(FrameLeft(input, i, input_channels),
-                   FrameRight(input, i, input_channels), output_channels,
-                   output, &produced);
-      }
-      Reset();
-      return produced;
-    }
-
-    const double step =
-        static_cast<double>(input_rate) / static_cast<double>(output_rate);
-    while (produced + output_channels <= output_capacity) {
-      const int index = static_cast<int>(std::floor(phase_));
-      if (index + 1 >= frames) {
-        break;
-      }
-      const double frac = phase_ - static_cast<double>(index);
-      int16_t left0 = 0;
-      int16_t right0 = 0;
-      int16_t left1 = 0;
-      int16_t right1 = 0;
-      SampleAt(input, frames, input_channels, index, &left0, &right0);
-      SampleAt(input, frames, input_channels, index + 1, &left1, &right1);
-      WriteFrame(Lerp(left0, left1, frac), Lerp(right0, right1, frac),
-                 output_channels, output, &produced);
-      phase_ += step;
-    }
-
-    last_left_ = FrameLeft(input, frames - 1, input_channels);
-    last_right_ = FrameRight(input, frames - 1, input_channels);
-    have_last_frame_ = true;
-    phase_ -= static_cast<double>(frames);
-    return produced;
-  }
-
- private:
-  static int16_t FrameLeft(const int16_t* input, int frame, int channels) {
-    if (channels == 1) {
-      return input[frame];
-    }
-    return input[frame * channels];
-  }
-
-  static int16_t FrameRight(const int16_t* input, int frame, int channels) {
-    if (channels == 1) {
-      return input[frame];
-    }
-    return input[frame * channels + 1];
-  }
-
-  static int16_t Lerp(int16_t start, int16_t end, double frac) {
-    const double mixed =
-        static_cast<double>(start) +
-        (static_cast<double>(end) - static_cast<double>(start)) * frac;
-    if (mixed > 32767.0) {
-      return 32767;
-    }
-    if (mixed < -32768.0) {
-      return -32768;
-    }
-    return static_cast<int16_t>(mixed);
-  }
-
-  void SampleAt(const int16_t* input, int frames, int channels, int index,
-                int16_t* left, int16_t* right) const {
-    if (index < 0) {
-      *left = have_last_frame_ ? last_left_ : FrameLeft(input, 0, channels);
-      *right = have_last_frame_ ? last_right_ : FrameRight(input, 0, channels);
-      return;
-    }
-    if (index >= frames) {
-      index = frames - 1;
-    }
-    *left = FrameLeft(input, index, channels);
-    *right = FrameRight(input, index, channels);
-  }
-
-  static void WriteFrame(int16_t left, int16_t right, int output_channels,
-                         int16_t* output, int* produced) {
-    if (output_channels == 1) {
-      output[*produced] = static_cast<int16_t>(
-          (static_cast<int32_t>(left) + static_cast<int32_t>(right)) / 2);
-      *produced += 1;
-      return;
-    }
-    output[*produced] = left;
-    output[*produced + 1] = right;
-    *produced += 2;
-  }
-
-  double phase_ = 0.0;
-  bool have_last_frame_ = false;
-  int16_t last_left_ = 0;
-  int16_t last_right_ = 0;
-};
-
-PcmConverter converter;
+uint32_t reported_underruns = 0;
+TickType_t last_underrun_log = 0;
+int16_t input_buffer[kConvertFrames * kMaxChannels];
 int16_t output_buffer[kMaxOutputSamples];
-int16_t input_buffer[kMaxInputSamples];
 uint8_t carry_bytes[kMaxCarryBytes];
 int carry_size = 0;
 uint32_t seen_format_generation = 0;
 uint8_t pending_bytes[kReceiveBytes + kMaxCarryBytes];
 
 void ResetStreamState() {
-  converter.Reset();
+  resampler.Reset();
   carry_size = 0;
-  warned_unsupported = false;
+  warned_convert = false;
   convert_chunks = 0;
 }
 
@@ -234,89 +120,67 @@ void LogResampleMode() {
   }
 }
 
-bool CodecCanPlay() {
-  return codec != nullptr && codec->OutputChannels() > 0 &&
-         codec->OutputSampleRate() > 0;
-}
-
-esp_err_t EnsureOutputEnabled() {
-  if (codec == nullptr) {
-    return ESP_ERR_INVALID_STATE;
+void LogUnderruns() {
+  const uint32_t underruns = AudioOutputUnderruns();
+  if (underruns == reported_underruns) {
+    return;
   }
-  if (codec->OutputEnabled()) {
-    return ESP_OK;
+  const TickType_t now = xTaskGetTickCount();
+  if (now - last_underrun_log < kUnderrunLogTicks) {
+    return;
   }
-  return codec->EnableOutput(true);
+  ESP_LOGW(kTag, "output underruns +%" PRIu32 " total=%" PRIu32,
+           underruns - reported_underruns, underruns);
+  reported_underruns = underruns;
+  last_underrun_log = now;
 }
 
 void WriteConverted(const uint8_t* data, int bytes) {
   if (g_call_route_active.load()) {
     return;
   }
-  if (!CodecCanPlay()) {
-    if (!warned_unsupported) {
-      ESP_LOGW(kTag, "codec does not support playback");
-      warned_unsupported = true;
+  const int input_channels = stream_channels.load();
+  const int input_rate = stream_sample_rate.load();
+  const int output_rate = codec->OutputSampleRate();
+  const esp_err_t configured = resampler.Configure(
+      input_rate, input_channels, output_rate, codec->OutputChannels());
+  if (configured != ESP_OK) {
+    if (!warned_convert) {
+      ESP_LOGE(kTag, "stream format unsupported, rate=%d channels=%d: %s",
+               input_rate, input_channels, esp_err_to_name(configured));
+      warned_convert = true;
     }
     return;
   }
 
-  const int input_channels = stream_channels.load();
-  const int input_rate = stream_sample_rate.load();
   const int frame_bytes = input_channels * static_cast<int>(sizeof(int16_t));
-  if (frame_bytes <= 0 || bytes < frame_bytes) {
-    return;
-  }
-
   const int frames = bytes / frame_bytes;
-  const int output_rate = codec->OutputSampleRate();
-  const int output_channels = codec->OutputChannels();
-  const int max_frames = kMaxInputSamples / input_channels;
-  if (max_frames <= 0) {
-    return;
-  }
-
   int frame_offset = 0;
   while (frame_offset < frames) {
     int chunk_frames = frames - frame_offset;
-    if (chunk_frames > max_frames) {
-      chunk_frames = max_frames;
+    if (chunk_frames > kConvertFrames) {
+      chunk_frames = kConvertFrames;
     }
-    const int chunk_bytes = chunk_frames * frame_bytes;
-    std::memcpy(input_buffer, data + frame_offset * frame_bytes,
-                static_cast<size_t>(chunk_bytes));
-    const int produced = converter.Convert(
-        input_buffer, chunk_frames, input_channels, input_rate, output_channels,
-        output_rate, output_buffer, kMaxOutputSamples);
-    if (produced <= 0) {
-      if (chunk_frames >= 2 || input_rate == output_rate) {
-        ESP_LOGW(kTag, "convert produced no samples, rate=%d frames=%d",
-                 input_rate, chunk_frames);
-      }
-      frame_offset += chunk_frames;
-      continue;
-    }
+    memcpy(input_buffer, data + frame_offset * frame_bytes,
+           static_cast<size_t>(chunk_frames * frame_bytes));
+    frame_offset += chunk_frames;
 
-    esp_err_t err = EnsureOutputEnabled();
-    if (err != ESP_OK) {
-      ESP_LOGE(kTag, "enable output failed: %s", esp_err_to_name(err));
-      return;
-    }
-    if (output_mutex != nullptr) {
-      xSemaphoreTake(output_mutex, portMAX_DELAY);
-    }
-    if (prompt_hold.load() || g_call_route_active.load()) {
-      if (output_mutex != nullptr) {
-        xSemaphoreGive(output_mutex);
+    const int produced = resampler.Process(input_buffer, chunk_frames,
+                                           output_buffer, kMaxOutputSamples);
+    if (produced < 0) {
+      if (!warned_convert) {
+        ESP_LOGE(kTag, "convert failed, rate=%d frames=%d", input_rate,
+                 chunk_frames);
+        warned_convert = true;
       }
       return;
     }
-    err = codec->Write(output_buffer, produced);
-    if (output_mutex != nullptr) {
-      xSemaphoreGive(output_mutex);
+    if (produced == 0) {
+      continue;  // The resampler is still filling its history.
     }
-    if (err != ESP_OK) {
-      ESP_LOGE(kTag, "codec write failed: %s", esp_err_to_name(err));
+    // Fails when a prompt or a call takes over; the stream is then dropped.
+    if (AudioOutputSubmit(AudioOutputSource::kMusic, output_buffer, produced) !=
+        ESP_OK) {
       return;
     }
     ++convert_chunks;
@@ -324,7 +188,6 @@ void WriteConverted(const uint8_t* data, int bytes) {
       ESP_LOGI(kTag, "playback %d -> %d size=%d", input_rate, output_rate,
                produced);
     }
-    frame_offset += chunk_frames;
   }
 }
 
@@ -332,9 +195,9 @@ void ConvertReceived(RingbufHandle_t buffer, void* item, size_t item_size) {
   const uint8_t* received = static_cast<const uint8_t*>(item);
   int pending_size = carry_size;
   if (carry_size > 0) {
-    std::memcpy(pending_bytes, carry_bytes, static_cast<size_t>(carry_size));
+    memcpy(pending_bytes, carry_bytes, static_cast<size_t>(carry_size));
   }
-  std::memcpy(pending_bytes + pending_size, received, item_size);
+  memcpy(pending_bytes + pending_size, received, item_size);
   pending_size += static_cast<int>(item_size);
   vRingbufferReturnItem(buffer, item);
 
@@ -350,8 +213,8 @@ void ConvertReceived(RingbufHandle_t buffer, void* item, size_t item_size) {
   }
   carry_size = pending_size - aligned;
   if (carry_size > 0 && carry_size <= kMaxCarryBytes) {
-    std::memcpy(carry_bytes, pending_bytes + aligned,
-                static_cast<size_t>(carry_size));
+    memcpy(carry_bytes, pending_bytes + aligned,
+           static_cast<size_t>(carry_size));
   } else {
     carry_size = 0;
   }
@@ -365,6 +228,7 @@ void HandlePlaybackBoundary() {
   }
 
   DrainRingBuffer(ring_buffer);
+  AudioOutputFlush(AudioOutputSource::kMusic);
   ResetStreamState();
   if (!switching) {
     if (playback_mutex != nullptr) {
@@ -423,6 +287,7 @@ void PlaybackTask(void* /*arg*/) {
       ResetStreamState();
       LogResampleMode();
     }
+    LogUnderruns();
 
     size_t item_size = 0;
     void* item =
@@ -441,6 +306,32 @@ void PlaybackTask(void* /*arg*/) {
   vTaskDelete(nullptr);
 }
 
+void ReleaseResources() {
+  if (ring_buffer != nullptr) {
+    vRingbufferDelete(ring_buffer);
+    ring_buffer = nullptr;
+  }
+  if (hold_buffer != nullptr) {
+    vRingbufferDelete(hold_buffer);
+    hold_buffer = nullptr;
+  }
+  if (playback_mutex != nullptr) {
+    vSemaphoreDelete(playback_mutex);
+    playback_mutex = nullptr;
+  }
+  resampler.Close();
+  codec = nullptr;
+}
+
+void NormalizeFormat(int* sample_rate, int* channels) {
+  if (*sample_rate <= 0) {
+    *sample_rate = 44100;
+  }
+  if (*channels != 1 && *channels != 2) {
+    *channels = 2;
+  }
+}
+
 }  // namespace
 
 esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
@@ -448,8 +339,13 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
     return ESP_ERR_INVALID_ARG;
   }
   if (running.load()) {
-    codec = playback_codec;
     return ESP_OK;
+  }
+
+  const esp_err_t err = AudioOutputStart(playback_codec);
+  if (err != ESP_OK) {
+    ESP_LOGE(kTag, "audio output start failed: %s", esp_err_to_name(err));
+    return err;
   }
 
   codec = playback_codec;
@@ -458,27 +354,11 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
   ring_buffer = xRingbufferCreate(kRingBufferBytes, RINGBUF_TYPE_BYTEBUF);
   hold_buffer = xRingbufferCreate(kRingBufferBytes, RINGBUF_TYPE_BYTEBUF);
   playback_mutex = xSemaphoreCreateMutex();
-  output_mutex = xSemaphoreCreateMutex();
   if (ring_buffer == nullptr || hold_buffer == nullptr ||
-      playback_mutex == nullptr || output_mutex == nullptr) {
+      playback_mutex == nullptr) {
     ESP_LOGE(kTag, "playback buffer create failed");
-    if (ring_buffer != nullptr) {
-      vRingbufferDelete(ring_buffer);
-      ring_buffer = nullptr;
-    }
-    if (hold_buffer != nullptr) {
-      vRingbufferDelete(hold_buffer);
-      hold_buffer = nullptr;
-    }
-    if (playback_mutex != nullptr) {
-      vSemaphoreDelete(playback_mutex);
-      playback_mutex = nullptr;
-    }
-    if (output_mutex != nullptr) {
-      vSemaphoreDelete(output_mutex);
-      output_mutex = nullptr;
-    }
-    codec = nullptr;
+    ReleaseResources();
+    AudioOutputStop();
     return ESP_ERR_NO_MEM;
   }
 
@@ -486,20 +366,14 @@ esp_err_t AudioPlaybackStart(AudioCodec* playback_codec) {
   g_call_route_active.store(false);
   running.store(true);
   const BaseType_t created =
-      xTaskCreate(PlaybackTask, "audio_playback", kTaskStackBytes, nullptr,
-                  kTaskPriority, &playback_task);
+      xTaskCreatePinnedToCore(PlaybackTask, "audio_playback", kTaskStackBytes,
+                              nullptr, kTaskPriority, &playback_task,
+                              kPlaybackTaskCore);
   if (created != pdPASS) {
     ESP_LOGE(kTag, "playback task create failed");
     running.store(false);
-    vRingbufferDelete(ring_buffer);
-    ring_buffer = nullptr;
-    vRingbufferDelete(hold_buffer);
-    hold_buffer = nullptr;
-    vSemaphoreDelete(playback_mutex);
-    playback_mutex = nullptr;
-    vSemaphoreDelete(output_mutex);
-    output_mutex = nullptr;
-    codec = nullptr;
+    ReleaseResources();
+    AudioOutputStop();
     return ESP_ERR_NO_MEM;
   }
 
@@ -517,36 +391,16 @@ void AudioPlaybackStop() {
   for (int i = 0; i < 50 && playback_task != nullptr; ++i) {
     vTaskDelay(pdMS_TO_TICKS(10));
   }
-  if (ring_buffer != nullptr) {
-    vRingbufferDelete(ring_buffer);
-    ring_buffer = nullptr;
-  }
-  if (hold_buffer != nullptr) {
-    vRingbufferDelete(hold_buffer);
-    hold_buffer = nullptr;
-  }
-  if (playback_mutex != nullptr) {
-    vSemaphoreDelete(playback_mutex);
-    playback_mutex = nullptr;
-  }
-  if (output_mutex != nullptr) {
-    vSemaphoreDelete(output_mutex);
-    output_mutex = nullptr;
-  }
+  AudioOutputStop();
   prompt_hold.store(false);
   g_call_route_active.store(false);
   switch_pending.store(false);
-  codec = nullptr;
+  if (playback_task != nullptr) {
+    ESP_LOGW(kTag, "playback task did not stop in time");
+    return;
+  }
+  ReleaseResources();
   ResetStreamState();
-}
-
-void NormalizeFormat(int* sample_rate, int* channels) {
-  if (*sample_rate <= 0) {
-    *sample_rate = 44100;
-  }
-  if (*channels != 1 && *channels != 2) {
-    *channels = 2;
-  }
 }
 
 void AudioPlaybackSetStreamFormat(int sample_rate, int channels) {
@@ -622,13 +476,15 @@ void AudioPlaybackFlush() { flush_requested.store(true); }
 
 void AudioPlaybackBeginPrompt() {
   prompt_hold.store(true);
-  if (output_mutex != nullptr) {
-    xSemaphoreTake(output_mutex, portMAX_DELAY);
-    xSemaphoreGive(output_mutex);
-  }
+  AudioOutputSetSourceActive(AudioOutputSource::kPrompt, true);
 }
 
+bool AudioPlaybackIsPromptActive() { return prompt_hold.load(); }
+
 void AudioPlaybackEndPrompt() {
+  // Let the end of the prompt play before music takes the output back.
+  AudioOutputDrain(AudioOutputSource::kPrompt, kPromptDrainMs);
+  AudioOutputSetSourceActive(AudioOutputSource::kPrompt, false);
   prompt_hold.store(false);
   const uint32_t skipped = prompt_skipped_packets.exchange(0);
   if (skipped > 0) {
@@ -637,30 +493,11 @@ void AudioPlaybackEndPrompt() {
 }
 
 esp_err_t AudioPlaybackWriteOutput(const int16_t* data, int samples) {
-  if (!running.load() || codec == nullptr) {
-    return ESP_ERR_INVALID_STATE;
-  }
-  if (data == nullptr || samples <= 0) {
-    return ESP_ERR_INVALID_ARG;
-  }
-  if (g_call_route_active.load()) {
+  const esp_err_t err =
+      AudioOutputSubmit(AudioOutputSource::kPrompt, data, samples);
+  // A call silently replaces the prompt.
+  if (err == ESP_ERR_INVALID_STATE && g_call_route_active.load()) {
     return ESP_OK;
-  }
-  if (output_mutex != nullptr) {
-    xSemaphoreTake(output_mutex, portMAX_DELAY);
-  }
-  if (g_call_route_active.load()) {
-    if (output_mutex != nullptr) {
-      xSemaphoreGive(output_mutex);
-    }
-    return ESP_OK;
-  }
-  esp_err_t err = EnsureOutputEnabled();
-  if (err == ESP_OK) {
-    err = codec->Write(data, samples);
-  }
-  if (output_mutex != nullptr) {
-    xSemaphoreGive(output_mutex);
   }
   return err;
 }
@@ -670,6 +507,7 @@ void AudioPlaybackSetCallRouteActive(bool active) {
   if (previous == active) {
     return;
   }
+  AudioOutputSetSourceActive(AudioOutputSource::kCall, active);
   flush_requested.store(true);
   ESP_LOGI(kTag, "call route %s, A2DP output %s", active ? "active" : "cleared",
            active ? "muted" : "resumed");
@@ -678,32 +516,7 @@ void AudioPlaybackSetCallRouteActive(bool active) {
 bool AudioPlaybackIsCallRouteActive() { return g_call_route_active.load(); }
 
 esp_err_t AudioPlaybackWriteCallOutput(const int16_t* data, int samples) {
-  if (!running.load() || codec == nullptr) {
-    return ESP_ERR_INVALID_STATE;
-  }
-  if (data == nullptr || samples <= 0) {
-    return ESP_ERR_INVALID_ARG;
-  }
-  if (!g_call_route_active.load()) {
-    return ESP_ERR_INVALID_STATE;
-  }
-  if (output_mutex != nullptr) {
-    xSemaphoreTake(output_mutex, portMAX_DELAY);
-  }
-  if (!g_call_route_active.load()) {
-    if (output_mutex != nullptr) {
-      xSemaphoreGive(output_mutex);
-    }
-    return ESP_ERR_INVALID_STATE;
-  }
-  esp_err_t err = EnsureOutputEnabled();
-  if (err == ESP_OK) {
-    err = codec->Write(data, samples);
-  }
-  if (output_mutex != nullptr) {
-    xSemaphoreGive(output_mutex);
-  }
-  return err;
+  return AudioOutputSubmit(AudioOutputSource::kCall, data, samples);
 }
 
 }  // namespace twin_a2dp_sink

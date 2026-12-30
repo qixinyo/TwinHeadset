@@ -10,7 +10,7 @@
 #include <driver/dac_continuous.h>
 #endif
 
-#include "audio_codec.h"
+#include "audio/codecs/audio_codec.h"
 
 namespace twin_a2dp_sink {
 
@@ -30,6 +30,8 @@ class NoAudioCodec : public AudioCodec {
   esp_err_t Read(int16_t* dest, int samples) override;
 
  private:
+  static constexpr int kWriteChunkSamples = 512;
+
   // Allocates the continuous DAC channels used for analog playback.
   esp_err_t CreateDac();
   // Releases DAC and PA resources owned by this backend.
@@ -39,10 +41,15 @@ class NoAudioCodec : public AudioCodec {
   // Mixes one interleaved PCM frame to a volume-scaled 8-bit DAC code.
   uint8_t ConvertFrame(const int16_t* frame) const;
 
-  std::mutex mutex_;
+  // Lock order: control, then the transfer lock. Transfers hold only their own
+  // lock, so register access never waits for a blocking transfer.
+  std::mutex control_mutex_;
+  std::mutex write_mutex_;
 #if SOC_DAC_SUPPORTED
   dac_continuous_handle_t dac_handle_ = nullptr;
 #endif
+  // Conversion buffer used only by Write().
+  uint8_t dac_codes_[kWriteChunkSamples] = {};
   bool initialized_ = false;
   bool dac_enabled_ = false;
 };

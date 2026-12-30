@@ -8,7 +8,7 @@
 #include <esp_codec_dev_defaults.h>
 #include <esp_err.h>
 
-#include "audio_codec.h"
+#include "audio/codecs/audio_codec.h"
 
 namespace twin_a2dp_sink {
 
@@ -38,7 +38,10 @@ class Es7243eAudioCodec : public AudioCodec {
   // Releases I2S and codec handles owned by this backend.
   void Release();
 
-  std::mutex mutex_;
+  // Lock order: control, then the transfer lock. Transfers hold only their own
+  // lock, so register access never waits for a blocking transfer.
+  std::mutex control_mutex_;
+  std::mutex read_mutex_;
   i2s_chan_handle_t rx_handle_ = nullptr;
   const audio_codec_data_if_t* data_if_ = nullptr;
   const audio_codec_ctrl_if_t* ctrl_if_ = nullptr;

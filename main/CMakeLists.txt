@@ -1,17 +1,25 @@
 set(SOURCES
     "main.cc"
-    "audio/audio_codec.cc"
-    "audio/audio_codec_type.cc"
-    "audio/audio_i2c_bus.cc"
-    "audio/audio_playback.cc"
-    "audio/audio_prompt.cc"
-    "audio/call_audio.cc"
-    "audio/codecs/es8311_audio_codec.cc"
+    "audio/call/call_audio.cc"
+    "audio/call/call_downlink.cc"
+    "audio/call/call_uplink.cc"
+    "audio/call/local_ringtone.cc"
+    "audio/codecs/audio_codec.cc"
+    "audio/codecs/audio_codec_type.cc"
+    "audio/codecs/audio_i2c_bus.cc"
     "audio/codecs/es7243e_audio_codec.cc"
+    "audio/codecs/es8311_audio_codec.cc"
     "audio/codecs/es8374_audio_codec.cc"
     "audio/codecs/es8388_audio_codec.cc"
     "audio/codecs/es8389_audio_codec.cc"
+    "audio/codecs/i2s_rx_overflow.cc"
     "audio/codecs/no_audio_codec.cc"
+    "audio/io/audio_input.cc"
+    "audio/io/audio_output.cc"
+    "audio/playback/audio_playback.cc"
+    "audio/processing/audio_resampler.cc"
+    "audio/processing/msbc_codec.cc"
+    "audio/prompt/audio_prompt.cc"
     "boards/board.cc"
     "bt_sink/bt_sink.cc"
     "bt_sink/bt_gap.cc"
@@ -23,8 +31,6 @@ set(SOURCES
 
 set(INCLUDE_DIRS
     "."
-    "audio"
-    "audio/codecs"
     "boards"
     "bt_sink"
 )
@@ -83,6 +89,10 @@ idf_component_register(
         esp_audio_codec
     WHOLE_ARCHIVE
 )
+
+# The resampler runs for every output sample, so optimize it in debug builds too.
+set_source_files_properties(audio/processing/audio_resampler.cc
+    PROPERTIES COMPILE_OPTIONS "-O2")
 
 # bt_gap.cc observes raw HCI events by wrapping the VHCI callback registration.
 # The other three keep this device slave on every link; see "Stay slave" there.

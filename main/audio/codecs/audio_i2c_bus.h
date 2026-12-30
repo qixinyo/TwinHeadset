@@ -1,5 +1,5 @@
-#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_I2C_BUS_H_
-#define TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_I2C_BUS_H_
+#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_I2C_BUS_H_
+#define TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_I2C_BUS_H_
 
 #include <cstdint>
 
@@ -21,4 +21,4 @@ uint8_t AudioCodecI2cAddr8Bit(uint8_t addr);
 
 }  // namespace twin_a2dp_sink
 
-#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_I2C_BUS_H_
+#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_I2C_BUS_H_

@@ -1,11 +1,11 @@
-#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_PROMPT_H_
-#define TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_PROMPT_H_
+#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_PROMPT_AUDIO_PROMPT_H_
+#define TWIN_A2DP_SINK_MAIN_AUDIO_PROMPT_AUDIO_PROMPT_H_
 
 #include <cstdint>
 
 #include <esp_err.h>
 
-#include "audio_codec.h"
+#include "audio/codecs/audio_codec.h"
 
 namespace twin_a2dp_sink {
 
@@ -28,4 +28,4 @@ void AudioPromptPlayDisconnected();
 
 }  // namespace twin_a2dp_sink
 
-#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_PROMPT_H_
+#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_PROMPT_AUDIO_PROMPT_H_

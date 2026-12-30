@@ -5,7 +5,7 @@
 
 #include <driver/gpio.h>
 
-#include "audio/audio_codec_type.h"
+#include "audio/codecs/audio_codec_type.h"
 
 namespace twin_a2dp_sink {
 

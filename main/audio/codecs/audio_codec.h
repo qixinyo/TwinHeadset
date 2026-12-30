@@ -1,12 +1,13 @@
-#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_CODEC_H_
-#define TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_CODEC_H_
+#ifndef TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_CODEC_H_
+#define TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_CODEC_H_
 
+#include <atomic>
 #include <cstdint>
 
 #include <driver/gpio.h>
 #include <esp_err.h>
 
-#include "audio_codec_type.h"
+#include "audio/codecs/audio_codec_type.h"
 
 namespace twin_a2dp_sink {
 
@@ -50,6 +51,9 @@ class AudioCodec {
   float InputGain() const { return input_gain_; }
   bool OutputEnabled() const { return output_enabled_; }
   bool InputEnabled() const { return input_enabled_; }
+  // Number of capture DMA buffers lost since boot because nobody read them in
+  // time. It also advances while capture is idle, so compare two readings.
+  uint32_t InputOverruns() const { return input_overruns_.load(); }
 
   // Prepares buses and the codec device. Returns ESP_OK on success.
   virtual esp_err_t Initialize();
@@ -68,7 +72,8 @@ class AudioCodec {
 
  protected:
   AudioCodecConfig config_;
-  int volume_ = 70;
+  std::atomic<int> volume_{70};
+  std::atomic<uint32_t> input_overruns_{0};
   float input_gain_ = 30.0f;
   bool output_enabled_ = false;
   bool input_enabled_ = false;
@@ -81,4 +86,4 @@ AudioCodec* AudioCodecCreate(const AudioCodecConfig& config);
 
 }  // namespace twin_a2dp_sink
 
-#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_AUDIO_CODEC_H_
+#endif  // TWIN_A2DP_SINK_MAIN_AUDIO_CODECS_AUDIO_CODEC_H_

@@ -12,7 +12,7 @@
 #include <esp_err.h>
 #include <esp_log.h>
 
-#include "audio/audio_codec.h"
+#include "audio/codecs/audio_codec.h"
 #include "boards/board.h"
 #include "bt_sink/bt_a2dp_sink.h"
 #include "bt_sink/bt_gap.h"

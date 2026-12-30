@@ -1,4 +1,4 @@
-#include "audio_i2c_bus.h"
+#include "audio/codecs/audio_i2c_bus.h"
 
 #include <cstdint>
 #include <mutex>

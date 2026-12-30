@@ -1,4 +1,4 @@
-#include "no_audio_codec.h"
+#include "audio/codecs/no_audio_codec.h"
 
 #include <cstdint>
 
@@ -7,20 +7,18 @@
 #include <esp_log.h>
 #include <mutex>
 #include <soc/soc_caps.h>
-#include <vector>
 
 #if SOC_DAC_SUPPORTED
 #include <driver/dac_continuous.h>
 #endif
 
-#include "audio_codec.h"
+#include "audio/codecs/audio_codec.h"
 
 namespace twin_a2dp_sink {
 
 constexpr char kTag[] = "NoAudioCodec";
 constexpr int kDmaDescNum = 8;
 constexpr int kDmaBufSize = 2048;
-constexpr int kWriteChunkSamples = 512;
 constexpr int kDefaultClkMinHz = 19600;
 constexpr int kDacMidCode = 128;
 constexpr gpio_num_t kDacChan0Gpio = GPIO_NUM_25;
@@ -35,7 +33,8 @@ NoAudioCodec::NoAudioCodec(const AudioCodecConfig& config)
 NoAudioCodec::~NoAudioCodec() { Release(); }
 
 esp_err_t NoAudioCodec::Initialize() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
   if (initialized_) {
     return ESP_OK;
   }
@@ -75,7 +74,7 @@ esp_err_t NoAudioCodec::Initialize() {
 }
 
 esp_err_t NoAudioCodec::SetOutputVolume(int volume) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
   if (volume < 0) {
     volume = 0;
   } else if (volume > 100) {
@@ -91,7 +90,8 @@ esp_err_t NoAudioCodec::SetInputGain(float gain) {
 }
 
 esp_err_t NoAudioCodec::EnableOutput(bool enable) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
   if (!initialized_) {
     return ESP_ERR_INVALID_STATE;
   }
@@ -141,7 +141,7 @@ esp_err_t NoAudioCodec::EnableInput(bool enable) {
 }
 
 esp_err_t NoAudioCodec::Write(const int16_t* data, int samples) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> write_lock(write_mutex_);
   if (data == nullptr || samples <= 0) {
     return ESP_ERR_INVALID_ARG;
   }
@@ -157,21 +157,18 @@ esp_err_t NoAudioCodec::Write(const int16_t* data, int samples) {
   return ESP_ERR_NOT_SUPPORTED;
 #else
   const int frames = samples / output_channels_;
-  std::vector<uint8_t> codes(static_cast<size_t>(frames));
-  for (int i = 0; i < frames; ++i) {
-    codes[static_cast<size_t>(i)] = ConvertFrame(data + i * output_channels_);
-  }
-
   int offset = 0;
   while (offset < frames) {
     int chunk = frames - offset;
     if (chunk > kWriteChunkSamples) {
       chunk = kWriteChunkSamples;
     }
+    for (int i = 0; i < chunk; ++i) {
+      dac_codes_[i] = ConvertFrame(data + (offset + i) * output_channels_);
+    }
     size_t loaded = 0;
-    esp_err_t err =
-        dac_continuous_write(dac_handle_, codes.data() + offset,
-                             static_cast<size_t>(chunk), &loaded, -1);
+    esp_err_t err = dac_continuous_write(
+        dac_handle_, dac_codes_, static_cast<size_t>(chunk), &loaded, -1);
     if (err != ESP_OK) {
       ESP_LOGE(kTag, "DAC write failed: %s", esp_err_to_name(err));
       return err;

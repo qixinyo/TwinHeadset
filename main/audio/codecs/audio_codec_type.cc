@@ -1,4 +1,4 @@
-#include "audio_codec_type.h"
+#include "audio/codecs/audio_codec_type.h"
 
 // Maps a codec identifier to a stable display name.
 

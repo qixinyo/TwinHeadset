@@ -1,6 +1,5 @@
-#include "audio_prompt.h"
+#include "audio/prompt/audio_prompt.h"
 
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -14,20 +13,25 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
-#include "audio_codec.h"
-#include "audio_playback.h"
+#include "audio/codecs/audio_codec.h"
+#include "audio/io/audio_task_core.h"
+#include "audio/playback/audio_playback.h"
+#include "audio/processing/audio_resampler.h"
 
 namespace twin_a2dp_sink {
 namespace {
 
 constexpr char kTag[] = "AudioPrompt";
 constexpr int kQueueDepth = 8;
-// Opus decode needs about 20 KB of stack. PlayDecodedPcm also keeps a 8 KB
-// PCM buffer on this task, so the prompt stack stays above that combined use.
-constexpr int kTaskStackBytes = 40960;
-constexpr int kTaskPriority = 11;
+// Opus decode needs about 20 KB of stack.
+constexpr int kTaskStackBytes = 32768;
+// Below music and call audio. The output queue covers short delays.
+constexpr int kTaskPriority = 8;
 constexpr int kDecodeOutBytes = 4096;
-constexpr int kMaxOutputSamples = 4096;
+// Input frames converted at once. The output buffer has room for 8 kHz to
+// 48 kHz stereo plus a margin for the resampler.
+constexpr int kConvertFrames = 256;
+constexpr int kMaxOutputSamples = 3200;
 constexpr int kDigitCount = 6;
 
 enum class PromptKind : uint8_t {
@@ -84,6 +88,10 @@ TaskHandle_t prompt_task = nullptr;
 bool running = false;
 bool decoder_ready = false;
 
+// Used only by the prompt task.
+AudioResampler resampler;
+int16_t output_buffer[kMaxOutputSamples];
+
 const EmbeddedClip kDigitClips[10] = {
     {digit_0_ogg_start, digit_0_ogg_end}, {digit_1_ogg_start, digit_1_ogg_end},
     {digit_2_ogg_start, digit_2_ogg_end}, {digit_3_ogg_start, digit_3_ogg_end},
@@ -120,145 +128,41 @@ bool Enqueue(const PromptItem& item) {
   return true;
 }
 
-int16_t Lerp(int16_t start, int16_t end, double frac) {
-  const double mixed =
-      static_cast<double>(start) +
-      (static_cast<double>(end) - static_cast<double>(start)) * frac;
-  if (mixed > 32767.0) {
-    return 32767;
-  }
-  if (mixed < -32768.0) {
-    return -32768;
-  }
-  return static_cast<int16_t>(mixed);
-}
-
-int16_t MonoSample(const int16_t* input, int frames, int channels, int index) {
-  if (index < 0) {
-    index = 0;
-  }
-  if (index >= frames) {
-    index = frames - 1;
-  }
-  if (channels <= 1) {
-    return input[index];
-  }
-  const int32_t left = input[index * channels];
-  const int32_t right = input[index * channels + 1];
-  return static_cast<int16_t>((left + right) / 2);
-}
-
-class PromptResampler {
- public:
-  void Reset() {
-    phase_ = 0.0;
-    have_last_ = false;
-    last_sample_ = 0;
-  }
-
-  int Convert(const int16_t* input, int frames, int channels, int input_rate,
-              int output_channels, int output_rate, int16_t* output,
-              int output_capacity) {
-    if (input == nullptr || output == nullptr || frames <= 0 || channels <= 0 ||
-        input_rate <= 0 || output_channels <= 0 || output_rate <= 0) {
-      return 0;
-    }
-
-    int produced = 0;
-    if (input_rate == output_rate) {
-      for (int i = 0; i < frames; ++i) {
-        if (produced + output_channels > output_capacity) {
-          break;
-        }
-        WriteSample(MonoSample(input, frames, channels, i), output_channels,
-                    output, &produced);
-      }
-      Reset();
-      return produced;
-    }
-
-    const double step =
-        static_cast<double>(input_rate) / static_cast<double>(output_rate);
-    while (produced + output_channels <= output_capacity) {
-      const int index = static_cast<int>(std::floor(phase_));
-      if (index + 1 >= frames) {
-        break;
-      }
-      const double frac = phase_ - static_cast<double>(index);
-      int16_t sample0 = 0;
-      int16_t sample1 = 0;
-      if (index < 0) {
-        sample0 =
-            have_last_ ? last_sample_ : MonoSample(input, frames, channels, 0);
-      } else {
-        sample0 = MonoSample(input, frames, channels, index);
-      }
-      sample1 = MonoSample(input, frames, channels, index + 1);
-      WriteSample(Lerp(sample0, sample1, frac), output_channels, output,
-                  &produced);
-      phase_ += step;
-    }
-
-    last_sample_ = MonoSample(input, frames, channels, frames - 1);
-    have_last_ = true;
-    phase_ -= static_cast<double>(frames);
-    return produced;
-  }
-
- private:
-  static void WriteSample(int16_t sample, int output_channels, int16_t* output,
-                          int* produced) {
-    output[*produced] = sample;
-    *produced += 1;
-    if (output_channels > 1) {
-      output[*produced] = sample;
-      *produced += 1;
-    }
-  }
-
-  double phase_ = 0.0;
-  bool have_last_ = false;
-  int16_t last_sample_ = 0;
-};
-
-bool PlayDecodedPcm(PromptResampler* resampler, const uint8_t* pcm, int bytes,
-                    int sample_rate, int channels) {
-  if (pcm == nullptr || bytes <= 0 || sample_rate <= 0 || channels <= 0 ||
-      codec == nullptr) {
+bool PlayDecodedPcm(const uint8_t* pcm, int bytes, int sample_rate,
+                    int channels) {
+  if (pcm == nullptr || bytes <= 0 || codec == nullptr) {
     return false;
   }
-  if (AudioPlaybackIsCallRouteActive()) {
+  const esp_err_t configured =
+      resampler.Configure(sample_rate, channels, codec->OutputSampleRate(),
+                          codec->OutputChannels());
+  if (configured != ESP_OK) {
+    ESP_LOGE(kTag, "prompt format unsupported, rate=%d channels=%d: %s",
+             sample_rate, channels, esp_err_to_name(configured));
     return false;
   }
-  const int frame_bytes = channels * static_cast<int>(sizeof(int16_t));
-  if (frame_bytes <= 0 || bytes < frame_bytes) {
-    return true;
-  }
-  const int frames = bytes / frame_bytes;
-  int16_t output[kMaxOutputSamples];
-  int frame_offset = 0;
   const int16_t* samples = reinterpret_cast<const int16_t*>(pcm);
-  while (frame_offset < frames) {
+  int frames = bytes / (channels * static_cast<int>(sizeof(int16_t)));
+  while (frames > 0) {
     if (AudioPlaybackIsCallRouteActive()) {
       return false;
     }
-    int chunk = frames - frame_offset;
-    const int max_in = 512;
-    if (chunk > max_in) {
-      chunk = max_in;
+    const int chunk = frames < kConvertFrames ? frames : kConvertFrames;
+    const int produced =
+        resampler.Process(samples, chunk, output_buffer, kMaxOutputSamples);
+    if (produced < 0) {
+      ESP_LOGE(kTag, "prompt convert failed, rate=%d", sample_rate);
+      return false;
     }
-    const int produced = resampler->Convert(
-        samples + frame_offset * channels, chunk, channels, sample_rate,
-        codec->OutputChannels(), codec->OutputSampleRate(), output,
-        kMaxOutputSamples);
     if (produced > 0) {
-      const esp_err_t err = AudioPlaybackWriteOutput(output, produced);
+      const esp_err_t err = AudioPlaybackWriteOutput(output_buffer, produced);
       if (err != ESP_OK) {
         ESP_LOGE(kTag, "prompt write failed: %s", esp_err_to_name(err));
         return false;
       }
     }
-    frame_offset += chunk;
+    samples += chunk * channels;
+    frames -= chunk;
   }
   return true;
 }
@@ -296,7 +200,6 @@ bool PlayClip(const EmbeddedClip& clip) {
   int channels = 0;
   int bits = 0;
   bool ok = true;
-  PromptResampler resampler;
   resampler.Reset();
 
   while (remain > 0 && ok) {
@@ -359,9 +262,8 @@ bool PlayClip(const EmbeddedClip& clip) {
         ESP_LOGI(kTag, "prompt clip rate=%d channels=%d bits=%d", sample_rate,
                  channels, bits);
       }
-      if (!PlayDecodedPcm(&resampler, frame.buffer,
-                          static_cast<int>(frame.decoded_size), sample_rate,
-                          channels)) {
+      if (!PlayDecodedPcm(frame.buffer, static_cast<int>(frame.decoded_size),
+                          sample_rate, channels)) {
         ok = false;
         break;
       }
@@ -428,6 +330,7 @@ void PromptTask(void* /*arg*/) {
         break;
     }
     AudioPlaybackEndPrompt();
+    resampler.Close();
   }
   prompt_task = nullptr;
   vTaskDelete(nullptr);
@@ -462,8 +365,9 @@ esp_err_t AudioPromptStart(AudioCodec* prompt_codec) {
 
   running = true;
   const BaseType_t created =
-      xTaskCreate(PromptTask, "audio_prompt", kTaskStackBytes, nullptr,
-                  kTaskPriority, &prompt_task);
+      xTaskCreatePinnedToCore(PromptTask, "audio_prompt", kTaskStackBytes,
+                              nullptr, kTaskPriority, &prompt_task,
+                              kAudioTaskCore);
   if (created != pdPASS) {
     running = false;
     vQueueDelete(prompt_queue);

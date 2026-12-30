@@ -2,8 +2,8 @@
 
 #include <esp_log.h>
 
-#include "audio/audio_codec.h"
-#include "audio/audio_codec_type.h"
+#include "audio/codecs/audio_codec.h"
+#include "audio/codecs/audio_codec_type.h"
 #include "boards/board_audio_config.h"
 
 namespace twin_a2dp_sink {

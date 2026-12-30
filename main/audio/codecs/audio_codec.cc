@@ -1,15 +1,15 @@
-#include "audio_codec.h"
+#include "audio/codecs/audio_codec.h"
 
 #include <esp_err.h>
 #include <esp_log.h>
 
-#include "audio_codec_type.h"
-#include "es7243e_audio_codec.h"
-#include "es8311_audio_codec.h"
-#include "es8374_audio_codec.h"
-#include "es8388_audio_codec.h"
-#include "es8389_audio_codec.h"
-#include "no_audio_codec.h"
+#include "audio/codecs/audio_codec_type.h"
+#include "audio/codecs/es7243e_audio_codec.h"
+#include "audio/codecs/es8311_audio_codec.h"
+#include "audio/codecs/es8374_audio_codec.h"
+#include "audio/codecs/es8388_audio_codec.h"
+#include "audio/codecs/es8389_audio_codec.h"
+#include "audio/codecs/no_audio_codec.h"
 
 namespace twin_a2dp_sink {
 

@@ -1,10 +1,10 @@
 #include <esp_err.h>
 #include <esp_log.h>
 
-#include "audio/audio_codec.h"
-#include "audio/audio_codec_type.h"
-#include "audio/audio_playback.h"
-#include "audio/audio_prompt.h"
+#include "audio/codecs/audio_codec.h"
+#include "audio/codecs/audio_codec_type.h"
+#include "audio/playback/audio_playback.h"
+#include "audio/prompt/audio_prompt.h"
 #include "boards/board.h"
 #include "bt_sink/bt_control.h"
 #include "bt_sink/bt_sink.h"

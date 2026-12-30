@@ -1,4 +1,4 @@
-#include "es7243e_audio_codec.h"
+#include "audio/codecs/es7243e_audio_codec.h"
 
 #include <cstdint>
 #include <mutex>
@@ -11,8 +11,9 @@
 #include <esp_err.h>
 #include <esp_log.h>
 
-#include "audio_codec.h"
-#include "audio_i2c_bus.h"
+#include "audio/codecs/audio_codec.h"
+#include "audio/codecs/audio_i2c_bus.h"
+#include "audio/codecs/i2s_rx_overflow.h"
 
 namespace twin_a2dp_sink {
 
@@ -35,7 +36,8 @@ Es7243eAudioCodec::Es7243eAudioCodec(const AudioCodecConfig& config)
 Es7243eAudioCodec::~Es7243eAudioCodec() { Release(); }
 
 esp_err_t Es7243eAudioCodec::Initialize() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
+  std::lock_guard<std::mutex> read_lock(read_mutex_);
   if (initialized_) {
     return ESP_OK;
   }
@@ -63,7 +65,7 @@ esp_err_t Es7243eAudioCodec::SetOutputVolume(int volume) {
 }
 
 esp_err_t Es7243eAudioCodec::SetInputGain(float gain) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
   input_gain_ = gain;
   if (dev_ != nullptr && device_open_) {
     int ret = esp_codec_dev_set_in_gain(dev_, input_gain_);
@@ -85,7 +87,8 @@ esp_err_t Es7243eAudioCodec::EnableOutput(bool enable) {
 }
 
 esp_err_t Es7243eAudioCodec::EnableInput(bool enable) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> control_lock(control_mutex_);
+  std::lock_guard<std::mutex> read_lock(read_mutex_);
   if (!initialized_) {
     return ESP_ERR_INVALID_STATE;
   }
@@ -111,7 +114,7 @@ esp_err_t Es7243eAudioCodec::Write(const int16_t* data, int samples) {
 }
 
 esp_err_t Es7243eAudioCodec::Read(int16_t* dest, int samples) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> read_lock(read_mutex_);
   if (dest == nullptr || samples <= 0) {
     return ESP_ERR_INVALID_ARG;
   }
@@ -161,6 +164,7 @@ esp_err_t Es7243eAudioCodec::CreateRxChannel() {
     ESP_LOGE(kTag, "I2S RX init failed: %s", esp_err_to_name(err));
     return err;
   }
+  I2sAttachRxOverflowCounter(rx_handle_, &input_overruns_);
   err = i2s_channel_enable(rx_handle_);
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "I2S RX enable failed: %s", esp_err_to_name(err));

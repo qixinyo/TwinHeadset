@@ -20,7 +20,8 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
-#include "audio_playback.h"
+#include "audio/io/audio_task_core.h"
+#include "audio/playback/audio_playback.h"
 #include "bt_avrcp.h"
 #include "bt_gap.h"
 #include "bt_hf_client.h"
@@ -1042,7 +1043,9 @@ void DecoderTask(void* /*arg*/) {
     if (packet.audio_buf == nullptr) {
       continue;
     }
-    bool usable = out_buf != nullptr && !BtHfClientIsCallRouteActive();
+    // Decoding music that is discarded anyway would starve the prompt decoder.
+    bool usable = out_buf != nullptr && !BtHfClientIsCallRouteActive() &&
+                  !AudioPlaybackIsPromptActive();
     if (usable) {
       std::lock_guard<std::recursive_mutex> lock(g_peers_mutex);
       if (packet.generation != format_generation) {
@@ -1120,8 +1123,10 @@ esp_err_t StartDecoderPipeline() {
   }
   g_decode_running.store(true);
   g_raw_enabled.store(true);
-  if (xTaskCreate(DecoderTask, "a2dp_decode", kDecodeTaskStackBytes, nullptr,
-                  kDecodeTaskPriority, &g_decode_task) != pdPASS) {
+  if (xTaskCreatePinnedToCore(DecoderTask, "a2dp_decode",
+                              kDecodeTaskStackBytes, nullptr,
+                              kDecodeTaskPriority, &g_decode_task,
+                              kAudioTaskCore) != pdPASS) {
     g_decode_running.store(false);
     g_raw_enabled.store(false);
     vQueueDelete(g_raw_queue);

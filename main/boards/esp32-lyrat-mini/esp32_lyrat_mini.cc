@@ -10,8 +10,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
-#include "audio/audio_codec.h"
-#include "audio/audio_codec_type.h"
+#include "audio/codecs/audio_codec.h"
+#include "audio/codecs/audio_codec_type.h"
 #include "boards/board.h"
 #include "boards/board_audio_config.h"
 #include "boards/esp32-lyrat-mini/esp32_lyrat_mini_config.h"
