@@ -43,6 +43,7 @@ struct HfCallState {
   bool audio_connected = false;
   esp_hf_sync_conn_hdl_t sync_handle = kInvalidSyncHandle;
   uint16_t preferred_frame_size = 0;
+  int audio_sample_rate = 8000;
   BtHfCallState call_state = kHfCallStateIdle;
   bool route_active = false;
   uint32_t ring_count = 0;
@@ -59,6 +60,7 @@ std::atomic<bool> g_audio_connected{false};
 std::atomic<bool> g_in_band_ring{false};
 std::atomic<bool> g_local_ring_active{false};
 std::atomic<uint16_t> g_preferred_frame_size{0};
+std::atomic<int> g_audio_sample_rate{8000};
 std::atomic<esp_hf_sync_conn_hdl_t> g_sync_handle{kInvalidSyncHandle};
 std::atomic<BtHfAudioDataCallback> g_audio_data_callback{nullptr};
 
@@ -106,6 +108,7 @@ void PublishStateLocked() {
                             g_state.call_state == kHfCallStateRinging &&
                             !g_state.in_band_ring && !g_state.ring_suppressed);
   g_preferred_frame_size.store(g_state.preferred_frame_size);
+  g_audio_sample_rate.store(g_state.audio_sample_rate);
   g_sync_handle.store(g_state.sync_handle);
 }
 
@@ -252,6 +255,7 @@ void HandleConnectionState(const esp_hf_client_cb_param_t* param) {
     g_state.audio_connected = false;
     g_state.sync_handle = kInvalidSyncHandle;
     g_state.preferred_frame_size = 0;
+    g_state.audio_sample_rate = 8000;
     StopAnswerGraceTimerLocked();
     ApplyStateLocked("slc disconnected");
     return;
@@ -278,6 +282,7 @@ void HandleAudioState(const esp_hf_client_cb_param_t* param) {
     g_state.sync_handle = param->audio_stat.sync_conn_handle;
     g_state.preferred_frame_size = param->audio_stat.preferred_frame_size;
     g_state.audio_connected = true;
+    g_state.audio_sample_rate = 8000;
     PublishStateLocked();
     ESP_LOGI(kTag,
              "audio connected peer=%s sync_handle=%u preferred_frame_size=%u",
@@ -305,7 +310,27 @@ void HandleAudioState(const esp_hf_client_cb_param_t* param) {
 
   if (state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC ||
       state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_LC3) {
-    ESP_LOGW(kTag, "wideband SCO audio state=%d is not supported", state);
+    if (state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC) {
+      g_state.sync_handle = param->audio_stat.sync_conn_handle;
+      g_state.preferred_frame_size = param->audio_stat.preferred_frame_size;
+      g_state.audio_connected = true;
+      g_state.audio_sample_rate = 16000;
+      PublishStateLocked();
+      ESP_LOGI(kTag, "mSBC wideband audio connected, frame_size=%u",
+               static_cast<unsigned>(g_state.preferred_frame_size));
+      const esp_err_t err = esp_hf_client_register_audio_data_callback(
+          [](esp_hf_sync_conn_hdl_t, esp_hf_audio_buff_t* audio_buf,
+             bool is_bad_frame) {
+            if (audio_buf == nullptr) return;
+            BtHfAudioDataCallback callback = g_audio_data_callback.load();
+            if (callback && audio_buf->data && audio_buf->data_len > 0)
+              callback(audio_buf->data, audio_buf->data_len, is_bad_frame);
+            esp_hf_client_audio_buff_free(audio_buf);
+          });
+      if (err != ESP_OK) ESP_LOGE(kTag, "register mSBC callback failed: %s", esp_err_to_name(err));
+    } else {
+      ESP_LOGW(kTag, "LC3 wideband SCO audio state is not supported");
+    }
     return;
   }
 
@@ -599,6 +624,8 @@ bool BtHfClientIsLocalRingActive(void) { return g_local_ring_active.load(); }
 uint16_t BtHfClientGetPreferredFrameSize(void) {
   return g_preferred_frame_size.load();
 }
+
+int BtHfClientGetAudioSampleRate(void) { return g_audio_sample_rate.load(); }
 
 void BtHfClientSetAudioDataCallback(BtHfAudioDataCallback callback) {
   g_audio_data_callback.store(callback);

@@ -55,6 +55,8 @@ bool BtHfClientIsInBandRing(void);
 bool BtHfClientIsLocalRingActive(void);
 // Preferred uplink frame size in bytes reported when SCO audio connected.
 uint16_t BtHfClientGetPreferredFrameSize(void);
+// Returns the negotiated SCO PCM rate: 8000 for CVSD, 16000 for mSBC.
+int BtHfClientGetAudioSampleRate(void);
 
 // Registers the receiver of downlink SCO audio. `callback` may be null.
 void BtHfClientSetAudioDataCallback(BtHfAudioDataCallback callback);

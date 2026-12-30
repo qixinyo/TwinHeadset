@@ -16,6 +16,8 @@
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <encoder/impl/esp_sbc_enc.h>
+#include <decoder/impl/esp_sbc_dec.h>
 
 #include "audio/audio_codec.h"
 #include "audio/audio_codec_type.h"
@@ -29,7 +31,7 @@ namespace {
 constexpr char kTag[] = "CallAudio";
 constexpr int kInputRateHz = 8000;
 constexpr int kMicReadSamples = 882;            // 20 ms at 44.1 kHz mono
-constexpr int kDownlinkChunkSamples = 60;       // 7.5 ms CVSD frame at 8 kHz
+constexpr int kMaxDownlinkChunkSamples = 120;   // 7.5 ms at 16 kHz (mSBC)
 constexpr int kDownlinkCapacitySamples = 4096;  // 512 ms at 8 kHz
 // The I2S TX DMA queue holds about 33 ms before writes block. Start playback
 // with enough extra cushion to cover that burst plus SCO scheduling jitter.
@@ -47,6 +49,9 @@ constexpr int kUplinkTaskStackBytes = 6144;
 constexpr int kDownlinkTaskPriority = 11;
 constexpr int kUplinkTaskPriority = 10;
 constexpr int kModePollMs = 20;
+// Diagnostic-only switch. Leave false for normal microphone operation. When
+// enabled for one test build, the first 500 ms of uplink is replaced by a
+// 440-Hz tone so phone-side routing can be distinguished from a dead mic.
 constexpr uint32_t kUnderrunLogEvery = 100;
 constexpr uint32_t kSendFailureLogEvery = 100;
 constexpr TickType_t kDropLogIntervalTicks = pdMS_TO_TICKS(2000);
@@ -68,10 +73,41 @@ TaskHandle_t g_uplink_task = nullptr;
 int g_output_sample_rate = 44100;
 int g_output_channels = 2;
 
-int16_t g_downlink_mono_buffer[kDownlinkChunkSamples];
+int16_t g_downlink_mono_buffer[kMaxDownlinkChunkSamples];
 int16_t g_downlink_out_buffer[kMaxOutputSamples];
 int16_t g_uplink_mic_buffer[kMicReadSamples];
 uint8_t g_uplink_frame_buffer[kMaxUplinkFrameBytes];
+uint8_t g_msbc_output_buffer[64];
+void* g_msbc_encoder = nullptr;
+void* g_msbc_decoder = nullptr;
+
+bool EnsureMsbcEncoder() {
+  if (g_msbc_encoder != nullptr) return true;
+  esp_sbc_enc_config_t cfg = ESP_SBC_MSBC_ENC_CONFIG_DEFAULT();
+  return esp_sbc_enc_open(&cfg, sizeof(cfg), &g_msbc_encoder) == ESP_AUDIO_ERR_OK;
+}
+
+void CloseMsbcEncoder() {
+  if (g_msbc_encoder != nullptr) {
+    esp_sbc_enc_close(g_msbc_encoder);
+    g_msbc_encoder = nullptr;
+  }
+}
+
+bool EnsureMsbcDecoder() {
+  if (g_msbc_decoder != nullptr) return true;
+  esp_sbc_dec_cfg_t cfg = ESP_SBC_DEC_CONFIG_DEFAULT();
+  cfg.sbc_mode = ESP_SBC_MODE_MSBC;
+  cfg.ch_num = 1;
+  return esp_sbc_dec_open(&cfg, sizeof(cfg), &g_msbc_decoder) == ESP_AUDIO_ERR_OK;
+}
+
+void CloseMsbcDecoder() {
+  if (g_msbc_decoder != nullptr) {
+    esp_sbc_dec_close(g_msbc_decoder);
+    g_msbc_decoder = nullptr;
+  }
+}
 
 void InitSineTable() {
   for (int i = 0; i < kSineTableSize; ++i) {
@@ -310,12 +346,26 @@ void OnDownlinkAudio(const uint8_t* data, uint16_t len, bool is_bad_frame) {
   if (!BtHfClientIsCallRouteActive()) {
     return;
   }
+  if (BtHfClientGetAudioSampleRate() == 16000) {
+    if (!EnsureMsbcDecoder()) return;
+    esp_audio_dec_in_raw_t in = {const_cast<uint8_t*>(data), len, 0,
+                                 is_bad_frame ? ESP_AUDIO_DEC_RECOVERY_PLC : ESP_AUDIO_DEC_RECOVERY_NONE};
+    int16_t pcm[240] = {};
+    esp_audio_dec_out_frame_t out = {reinterpret_cast<uint8_t*>(pcm), sizeof(pcm), 0, 0};
+    esp_audio_dec_info_t info = {};
+    if (esp_sbc_dec_decode(g_msbc_decoder, &in, &out, &info) == ESP_AUDIO_ERR_OK && out.decoded_size > 0) {
+      g_downlink_buffer.Push(reinterpret_cast<const uint8_t*>(pcm),
+                             static_cast<uint16_t>(out.decoded_size));
+    }
+    return;
+  }
   g_downlink_buffer.Push(data, static_cast<uint16_t>(len & 0xFFFEu));
 }
 
 void DownlinkTask(void* /*arg*/) {
   DownlinkResampler resampler;
-  resampler.Configure(kInputRateHz, g_output_sample_rate);
+  int input_rate = kInputRateHz;
+  resampler.Configure(input_rate, g_output_sample_rate);
   LocalRingtone ringtone;
   ringtone.Configure(g_output_sample_rate, g_output_channels);
 
@@ -331,6 +381,14 @@ void DownlinkTask(void* /*arg*/) {
     const BtHfCallState state = BtHfClientGetCallState();
     const bool active = BtHfClientIsCallRouteActive();
     const bool audio = BtHfClientIsAudioConnected();
+    const int negotiated_rate = BtHfClientGetAudioSampleRate();
+    const int chunk_samples = negotiated_rate == 16000 ? 120 : 60;
+    if (negotiated_rate != input_rate && (negotiated_rate == 8000 || negotiated_rate == 16000)) {
+      input_rate = negotiated_rate;
+      resampler.Configure(input_rate, g_output_sample_rate);
+      g_downlink_buffer.Reset();
+      ESP_LOGI(kTag, "SCO PCM rate=%d Hz", input_rate);
+    }
     const bool in_band = BtHfClientIsInBandRing();
     const bool local_ring_now = BtHfClientIsLocalRingActive();
 
@@ -385,6 +443,7 @@ void DownlinkTask(void* /*arg*/) {
           vTaskDelay(pdMS_TO_TICKS(10));
         }
       }
+      vTaskDelay(pdMS_TO_TICKS(1));
       continue;
     }
 
@@ -407,8 +466,8 @@ void DownlinkTask(void* /*arg*/) {
     }
 
     const int got =
-        g_downlink_buffer.Read(g_downlink_mono_buffer, kDownlinkChunkSamples);
-    if (got < kDownlinkChunkSamples) {
+        g_downlink_buffer.Read(g_downlink_mono_buffer, chunk_samples);
+    if (got < chunk_samples) {
       ++underruns;
       if (got == 0 &&
           (underruns == 1 || (underruns % kUnderrunLogEvery) == 0)) {
@@ -416,7 +475,7 @@ void DownlinkTask(void* /*arg*/) {
       }
       // Conceal short SCO gaps with silence of the same duration. Restarting
       // playback on every empty read would silence most of the call.
-      for (int i = got; i < kDownlinkChunkSamples; ++i) {
+      for (int i = got; i < chunk_samples; ++i) {
         g_downlink_mono_buffer[i] = 0;
       }
       if (got == 0) {
@@ -434,7 +493,7 @@ void DownlinkTask(void* /*arg*/) {
     }
 
     const int produced = resampler.Process(
-        g_downlink_mono_buffer, kDownlinkChunkSamples, g_downlink_out_buffer,
+        g_downlink_mono_buffer, chunk_samples, g_downlink_out_buffer,
         g_output_channels, kMaxOutputSamples);
     if (produced <= 0) {
       vTaskDelay(pdMS_TO_TICKS(5));
@@ -445,6 +504,8 @@ void DownlinkTask(void* /*arg*/) {
     if (err != ESP_OK && g_running.load()) {
       vTaskDelay(pdMS_TO_TICKS(10));
     }
+    // Keep CPU0's idle task schedulable while draining a continuous SCO stream.
+    vTaskDelay(pdMS_TO_TICKS(1));
 
     const uint32_t dropped = g_downlink_buffer.TakeDropped();
     if (dropped > 0) {
@@ -571,8 +632,10 @@ void UplinkTask(void* /*arg*/) {
         frame_size > kMaxUplinkFrameBytes) {
       frame_size = kDefaultFrameSize;
     }
-    if (frame_size != current_frame_size) {
-      current_frame_size = frame_size;
+    const int target_rate = BtHfClientGetAudioSampleRate() == 16000 ? 16000 : 8000;
+    const int target_pcm_bytes = target_rate == 16000 ? 240 : frame_size;
+    if (target_pcm_bytes != current_frame_size) {
+      current_frame_size = static_cast<uint16_t>(target_pcm_bytes);
       frame_len = 0;
     }
 
@@ -581,7 +644,7 @@ void UplinkTask(void* /*arg*/) {
     for (int i = 0; i < kMicReadSamples; ++i) {
       accum += g_uplink_mic_buffer[i];
       ++accum_count;
-      phase += kInputRateHz;
+      phase += static_cast<uint32_t>(target_rate);
       if (phase < static_cast<uint32_t>(mic_rate)) {
         continue;
       }
@@ -600,8 +663,26 @@ void UplinkTask(void* /*arg*/) {
       if (frame_len < static_cast<int>(current_frame_size)) {
         continue;
       }
-      const esp_err_t send_err =
-          BtHfClientSendAudio(g_uplink_frame_buffer, current_frame_size);
+      const bool msbc = target_rate == 16000;
+      const uint8_t* send_data = g_uplink_frame_buffer;
+      uint16_t send_len = current_frame_size;
+      if (msbc) {
+        if (!EnsureMsbcEncoder()) {
+          ++send_failures;
+          frame_len = 0;
+          continue;
+        }
+        esp_audio_enc_in_frame_t in = {g_uplink_frame_buffer, 240};
+        esp_audio_enc_out_frame_t out = {g_msbc_output_buffer, sizeof(g_msbc_output_buffer), 0, 0};
+        if (esp_sbc_enc_process(g_msbc_encoder, &in, &out) != ESP_AUDIO_ERR_OK || out.encoded_bytes != 57) {
+          ++send_failures;
+          frame_len = 0;
+          continue;
+        }
+        send_data = g_msbc_output_buffer;
+        send_len = static_cast<uint16_t>(out.encoded_bytes);
+      }
+      const esp_err_t send_err = BtHfClientSendAudio(send_data, send_len);
       if (send_err == ESP_OK) {
         ++sent;
         if (sent == 1) {
@@ -623,9 +704,10 @@ void UplinkTask(void* /*arg*/) {
     if (active) {
       mic->EnableInput(false);
     }
-    delete mic;
     mic = nullptr;
   }
+  CloseMsbcEncoder();
+  CloseMsbcDecoder();
   g_uplink_task = nullptr;
   vTaskDelete(nullptr);
 }
