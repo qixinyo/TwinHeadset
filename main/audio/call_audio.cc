@@ -461,32 +461,16 @@ void DownlinkTask(void* /*arg*/) {
 }
 
 AudioCodec* CreateMicCodec() {
-  const BoardAudioConfig& audio = Board::GetInstance().GetAudioConfig();
-  AudioCodecConfig config = {};
-  config.type = kAudioCodecTypeEs7243e;
-  config.sample_rate = audio.input_sample_rate;
-  config.input_sample_rate = audio.input_sample_rate;
-  config.i2c_sda = audio.i2c_sda;
-  config.i2c_scl = audio.i2c_scl;
-  // I2S0 already drives the shared MCLK on GPIO0; leave I2S1 MCLK unrouted so
-  // it does not reconfigure that pin.
-  config.adc_i2s_mclk = GPIO_NUM_NC;
-  config.adc_i2s_bclk = audio.adc_i2s_bclk;
-  config.adc_i2s_ws = audio.adc_i2s_ws;
-  config.adc_i2s_din = audio.adc_i2s_din;
-  config.adc_i2c_addr = audio.adc_i2c_addr;
-
-  AudioCodec* codec = AudioCodecCreate(config);
+  // This LyraT-Mini has been modified so the ES8311 handles both playback and
+  // capture. Reuse the board-owned duplex codec instead of constructing an
+  // ES7243E/I2S1 capture device.
+  AudioCodec* codec = Board::GetInstance().GetAudioCodec();
   if (codec == nullptr) {
-    ESP_LOGE(kTag, "microphone codec create failed");
+    ESP_LOGE(kTag, "board microphone codec unavailable");
     return nullptr;
   }
-  const esp_err_t err = codec->Initialize();
-  if (err != ESP_OK) {
-    ESP_LOGE(kTag, "audio ADC init failed: %s", esp_err_to_name(err));
-    delete codec;
-    return nullptr;
-  }
+  ESP_LOGI(kTag, "microphone codec ready: type=%s input_rate=%d (board codec)",
+           AudioCodecTypeName(codec->Type()), codec->InputSampleRate());
   return codec;
 }
 
@@ -550,6 +534,15 @@ void UplinkTask(void* /*arg*/) {
         mic_failed = true;
         vTaskDelay(pdMS_TO_TICKS(100));
         continue;
+      }
+      // Keep the ADC gain explicit: the codec object may be reused after a
+      // previous call and its stored gain must not depend on backend defaults.
+      // ES8311 capture was clipping at the previous 30 dB setting. Keep
+      // headroom for speech peaks while retaining useful microphone level.
+      const esp_err_t gain_err = mic->SetInputGain(20.0f);
+      if (gain_err != ESP_OK) {
+        ESP_LOGW(kTag, "set microphone gain failed: %s",
+                 esp_err_to_name(gain_err));
       }
       active = true;
       accum = 0;
