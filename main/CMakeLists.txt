@@ -47,7 +47,7 @@ if(CMAKE_BUILD_EARLY_EXPANSION AND NOT BOARD_DIR)
 endif()
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION AND NOT BOARD_DIR)
-    message(FATAL_ERROR "未选择开发板。请在 menuconfig 中打开 TwinA2DPSink -> Target Board。")
+    message(FATAL_ERROR "未选择开发板。请在 menuconfig 中打开 TwinHeadset -> Target Board。")
 endif()
 
 file(GLOB BOARD_SOURCES

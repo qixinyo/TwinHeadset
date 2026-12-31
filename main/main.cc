@@ -17,7 +17,7 @@ extern "C" void app_main(void) {
   twin_a2dp_sink::Board& board = twin_a2dp_sink::Board::GetInstance();
   board.Initialize();
 
-  ESP_LOGI(kTag, "TwinA2DPSink start, board=%s codec=%s", board.GetName(),
+  ESP_LOGI(kTag, "TwinHeadset start, board=%s codec=%s", board.GetName(),
            twin_a2dp_sink::AudioCodecTypeName(board.GetAudioCodecType()));
 
   esp_err_t err = twin_a2dp_sink::AudioPlaybackStart(board.GetAudioCodec());

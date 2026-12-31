@@ -1,4 +1,4 @@
-menu "TwinA2DPSink"
+menu "TwinHeadset Configuration"
 
 choice BOARD_TYPE
     prompt "Target Board"
@@ -18,5 +18,12 @@ config BOARD_NAME
     string
     default "esp32-lyrat-mini" if BOARD_TYPE_ESP32_LYRAT_MINI
     default "unknown"
+
+config TWINHEADSET_BT_DEVICE_NAME
+    string "Bluetooth device name"
+    default "TwinHeadset"
+    help
+        Name advertised by the device over Bluetooth Classic.
+        The name is applied during Bluetooth GAP initialization.
 
 endmenu

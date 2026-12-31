@@ -6,12 +6,13 @@
 
 #include <esp_bt_defs.h>
 #include <esp_err.h>
+#include "sdkconfig.h"
 
 #ifdef __cplusplus
 namespace twin_a2dp_sink {
 #endif
 
-inline constexpr char kBtGapDeviceName[] = "TwinA2DPSink";
+inline constexpr char kBtGapDeviceName[] = CONFIG_TWINHEADSET_BT_DEVICE_NAME;
 
 #ifdef __cplusplus
 extern "C" {

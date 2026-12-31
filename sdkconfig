@@ -407,7 +407,7 @@ CONFIG_IDF_TARGET_ARCH="xtensa"
 # default:
 CONFIG_IDF_TARGET="esp32"
 # default:
-CONFIG_IDF_INIT_VERSION="6.1.0"
+CONFIG_IDF_INIT_VERSION="6.2.0"
 # default:
 CONFIG_IDF_TARGET_ESP32=y
 # default:
@@ -711,13 +711,14 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
-# TwinA2DPSink
+# TwinHeadset Configuration
 #
 # default:
 CONFIG_BOARD_TYPE_ESP32_LYRAT_MINI=y
 # default:
 CONFIG_BOARD_NAME="esp32-lyrat-mini"
-# end of TwinA2DPSink
+CONFIG_TWINHEADSET_BT_DEVICE_NAME="TwinHeadset"
+# end of TwinHeadset Configuration
 
 #
 # Compiler options

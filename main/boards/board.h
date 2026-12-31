@@ -8,7 +8,7 @@
 
 namespace twin_a2dp_sink {
 
-static_assert(kTwinTargetSupported, "TwinA2DPSink requires the ESP32 target.");
+static_assert(kTwinTargetSupported, "TwinHeadset requires the ESP32 target.");
 
 // Keys a board can report. A board only reports the ones it has. What a key
 // does is decided by the application, not by the board.
